@@ -22,6 +22,9 @@ pub struct StartArgs {
   /// Running kind.
   #[arg(long)]
   kind: Option<Kind>,
+  /// Working directory on which programme runs.
+  #[arg(long)]
+  root: Option<String>,
   /// Lowest level of logger.
   /// Prints logs whose level is above `log_level`.
   #[arg(long)]
@@ -90,6 +93,10 @@ pub fn handle(args: StartArgs) -> anyhow::Result<()> {
 
   if let Some(kind) = args.kind {
     config.kind = kind.into();
+  }
+
+  if let Some(root) = args.root {
+    config.root = root;
   }
 
   config.provider = args.provider;
