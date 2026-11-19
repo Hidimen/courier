@@ -13,6 +13,9 @@ pub struct Config {
   pub listen: Vec<String>,
   #[marquage(default)]
   pub kind: RunningKind,
+  /// Refers to working directory of programme.
+  #[marquage(default = "./")]
+  pub root: String,
   /// Maximal processing milliseconds for shutdown.
   #[marquage(default = 10000)]
   pub shutdown_timeout: usize,
@@ -38,6 +41,7 @@ impl Default for Config {
       provider: None,
       listen: vec!["0.0.0.0:4030".into()],
       kind: RunningKind::Stream,
+      root: "./".to_string(),
       shutdown_timeout: 10000,
       logger: logger::Config::default(),
       event: Default::default(),
