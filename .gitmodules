@@ -1,3 +1,0 @@
-[submodule "courier_core/extension/wit"]
-	path = courier_core/extension/wit
-	url = https://github.com/Hidimen/courier-plugin-wit.git
