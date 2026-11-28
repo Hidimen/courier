@@ -2,6 +2,7 @@
 name = "plugin_contract"
 description = "Plugin contract for project"
 version = "0.0.1"
+repository = "https://github.com/Hidimen/courier"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
