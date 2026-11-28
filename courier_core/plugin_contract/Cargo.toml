@@ -1,0 +1,13 @@
+[package]
+name = "plugin_contract"
+description = "Plugin contract for project"
+version = "0.0.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+doc = false
+
+[dependencies]
