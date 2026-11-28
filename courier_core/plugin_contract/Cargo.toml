@@ -1,5 +1,5 @@
 [package]
-name = "plugin_contract"
+name = "courier_plugin_contract"
 description = "Plugin contract for project"
 version = "0.0.1"
 repository = "https://github.com/Hidimen/courier"

@@ -319,6 +319,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
+name = "courier_plugin_contract"
+version = "0.0.1"
+
+[[package]]
 name = "cpp_demangle"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -755,8 +759,8 @@ dependencies = [
 name = "extension"
 version = "0.1.0-alpha.2"
 dependencies = [
+ "courier_plugin_contract",
  "logger",
- "plugin_contract",
  "thiserror 2.0.21",
  "wasmtime",
 ]
@@ -2456,10 +2460,6 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
-
-[[package]]
-name = "plugin_contract"
-version = "0.0.1"
 
 [[package]]
 name = "portable-atomic"
