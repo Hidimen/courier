@@ -8,4 +8,8 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-wasmtime = "50.0.1"
+thiserror.workspace = true
+libloading = "0.9.1"
+
+logger = { path = "../logger" }
+plugin_contract = { path = "../plugin_contract" }

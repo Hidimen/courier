@@ -170,7 +170,7 @@ async fn run_instance(config: &Config) -> anyhow::Result<()> {
   let module =
     registry.get(name).with_context(|| format!("Unknown builtin `{name}`"))?;
 
-  let depot = build_depot(module, config)?;
+  let mut depot = build_depot(module, config)?;
 
   // The depot's root token: cancelling it stops every task at once, which
   // is exactly what every shutdown path below does.
@@ -234,7 +234,8 @@ fn build_depot(
     anyhow::bail!("No addresses specified");
   }
 
-  let mut depot = Depot::new(config.shutdown_timeout);
+  let mut depot =
+    Depot::new(PathBuf::from(&config.root), config.shutdown_timeout);
 
   match config.kind {
     RunningKind::Stream => {

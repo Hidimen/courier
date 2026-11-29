@@ -31,10 +31,6 @@ pub async fn handle(args: RunArgs) -> anyhow::Result<()> {
     None => backend::locate_project().await?,
   };
 
-  if !crate::checker::is_courier(&root).await? {
-    anyhow::bail!("Project is not courier");
-  }
-
   backend::run_project(
     &root,
     args.with_all_modules,

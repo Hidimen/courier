@@ -38,10 +38,6 @@ pub async fn handle(args: BuildArgs) -> anyhow::Result<()> {
     None => backend::locate_project().await?,
   };
 
-  if !crate::checker::is_courier(&root).await? {
-    anyhow::bail!("Project is not courier");
-  }
-
   let output = args.output.unwrap_or_else(|| root.join("output"));
   let mode = if args.release { "release" } else { "debug" };
 

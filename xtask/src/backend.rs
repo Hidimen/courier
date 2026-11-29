@@ -13,7 +13,7 @@ use anyhow::Context;
 use loglet::info;
 
 use crate::paths::{cache_path, output_path, project_root, target_path};
-use crate::{BuiltinModule, checker, register};
+use crate::{BuiltinModule, register};
 
 /// The cargo package that owns the `courier` executable.
 const COURIER_PACKAGE: &str = "waybill";
@@ -179,10 +179,6 @@ pub async fn run_project(
 pub async fn clean_project(
   root: &Path, skip_target: bool,
 ) -> anyhow::Result<()> {
-  if !checker::is_courier(root).await? {
-    anyhow::bail!("Project is not courier");
-  }
-
   if !skip_target {
     remove_dir(&target_path(root)).await?;
     info!("Cleaned `target` directory");
@@ -209,10 +205,6 @@ pub async fn clean_project(
 /// manifest is not a courier workspace manifest.
 pub async fn locate_project() -> anyhow::Result<PathBuf> {
   let root = project_root()?;
-
-  if !checker::is_courier(&root).await? {
-    anyhow::bail!("Project is not courier");
-  }
 
   Ok(root)
 }

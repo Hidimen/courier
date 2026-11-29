@@ -1,0 +1,12 @@
+[package]
+name = "plugin_api"
+description = "API for plugin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+plugin_contract = { path = "../courier_core/plugin_contract" }
+plugin_macro = { path = "../macros/plugin_macro" }
