@@ -1,10 +1,12 @@
 use std::{
   io::{self, ErrorKind},
   net::SocketAddr,
+  path::PathBuf,
   sync::Arc,
   time::Duration,
 };
 
+use extension::plugin::PluginManager;
 use logger::error;
 use network::transport::{StreamTransport, Transport};
 use protocol::Protocol;
@@ -18,6 +20,7 @@ use crate::{
 
 pub struct Depot {
   handles: JoinSet<()>,
+  plugin_manager: PluginManager,
   shutdown_handle: ShutdownHandle,
   metrics: Metrics,
 }
@@ -25,11 +28,15 @@ pub struct Depot {
 impl Depot {
   /// Creates an instance with no pods and a root shutdown token that
   /// carries `shutdown_timeout` as its grace period.
-  pub fn new(shutdown_timeout: usize) -> Self {
+  pub fn new(root: PathBuf, shutdown_timeout: usize) -> Self {
     let shutdown_handle = ShutdownHandle::new(shutdown_timeout);
+    let plugin_dir = root.join("plugins");
+    let mut plugin_mgr = PluginManager::new(plugin_dir);
+    plugin_mgr.load_all().expect("Unable to load all plugins");
 
     Self {
       handles: JoinSet::new(),
+      plugin_manager: plugin_mgr,
       shutdown_handle,
       metrics: Metrics { transport: "<Unknown>", protocol: "<Unknown>" },
     }
@@ -121,8 +128,16 @@ impl Depot {
   /// — stops every pod at once. Each pod is joined afterwards, so this
   /// resolves only once every pod task has ended and the host may flush
   /// the event bus and the logger without losing records.
-  pub async fn wait(self) {
-    self.handles.join_all().await;
+  pub async fn wait(&mut self) {
+    while let Some(result) = self.handles.join_next().await {
+      if let Err(e) = result {
+        error!("An error occurred when a task exited: {}", e);
+      }
+    }
+
+    unsafe {
+      self.plugin_manager.unload_all();
+    }
   }
 
   /// Returns the instance-wide (root) shutdown handle.

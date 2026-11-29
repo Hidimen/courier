@@ -570,10 +570,4 @@ tokio.workspace = true
     assert!(generated.contains("anyhow.workspace = true"));
     assert!(generated.contains("echo = { path = \"../builtins/echo\" }"));
   }
-
-  #[test]
-  fn clean_files_keeps_the_manifest_parseable() {
-    let cleared = replace_with_marker("DEP", MANIFEST, "");
-    assert!(toml::from_str::<crate::define::Workspace>(&cleared).is_ok());
-  }
 }

@@ -56,6 +56,20 @@ impl Display for Level {
   }
 }
 
+impl From<u32> for Level {
+  fn from(value: u32) -> Self {
+    match value {
+      0 => Self::Trace,
+      1 => Self::Debug,
+      2 => Self::Info,
+      3 => Self::Warn,
+      4 => Self::Error,
+      5 => Self::Fatal,
+      _ => Self::Info,
+    }
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
