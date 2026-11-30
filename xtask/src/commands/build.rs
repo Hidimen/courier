@@ -27,8 +27,8 @@ pub struct BuildArgs {
   /// Keep the generated artifacts instead of rolling them back.
   #[arg(long)]
   pub keep: bool,
-  /// Extra arguments forwarded to `cargo build`.
-  #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
+  /// Extra arguments forwarded to `cargo build`, after `--`.
+  #[arg(last = true, value_name = "ARGS")]
   pub args: Vec<String>,
 }
 

@@ -1,23 +1,34 @@
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, c_char, c_void};
 
 use logger::{Level, Logger, Record};
 use plugin_contract::HostVTable;
 
-/// Namespace reported for every record a plugin emits through the host.
-const NAMESPACE: &str = "plugin";
+/// Namespace prefix reported for every record a plugin emits through the host.
+const PREFIX: &str = "plugin";
 
-static HOST: HostVTable = HostVTable { log };
+/// Namespace used when the callback receives no context.
+const FALLBACK_NAMESPACE: &str = "plugin";
 
-/// Returns the vtable handed to plugins.
-///
-/// The vtable lives in the host's static storage for the whole process, so the
-/// pointer given to a plugin never dangles and the plugin must only borrow it.
-/// Ownership never crosses the FFI boundary in either direction.
-pub fn get_host() -> &'static HostVTable {
-  &HOST
+/// Host state a plugin's log callback needs, kept opaque to the plugin.
+struct Context {
+  namespace: &'static str,
 }
 
-extern "C" fn log(level: u32, msg: *const c_char) {
+/// Builds the vtable handed to a single plugin.
+///
+/// The namespace and the context live for the process lifetime: log records are
+/// rendered asynchronously and may outlive the module that produced them.
+pub(crate) fn new_host(name: &str) -> Box<HostVTable> {
+  let namespace: &'static str =
+    Box::leak(format!("{PREFIX}/{name}").into_boxed_str());
+  let context = Box::into_raw(Box::new(Context { namespace }));
+
+  Box::new(HostVTable { userdata: context.cast(), log })
+}
+
+unsafe extern "C" fn log(
+  userdata: *mut c_void, level: u32, msg: *const c_char,
+) {
   let Some(logger) = Logger::instance() else {
     return;
   };
@@ -26,12 +37,18 @@ extern "C" fn log(level: u32, msg: *const c_char) {
     return;
   }
 
-  let level = Level::from(level);
+  let namespace = if userdata.is_null() {
+    FALLBACK_NAMESPACE
+  } else {
+    // SAFETY: `userdata` is the context leaked by `new_host`, which the plugin
+    // echoes back unchanged as the contract requires.
+    unsafe { (*userdata.cast::<Context>()).namespace }
+  };
 
   // SAFETY: `msg` is a NUL-terminated string owned by the plugin and only
   // guaranteed to live for the duration of this call. It is copied into an
   // owned `String` before returning, so the plugin stays free to release it.
   let msg = unsafe { CStr::from_ptr(msg) }.to_string_lossy().into_owned();
 
-  logger.log(Record::new(level, NAMESPACE, msg));
+  logger.log(Record::new(Level::from(level), namespace, msg));
 }

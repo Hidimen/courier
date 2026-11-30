@@ -1,8 +1,3 @@
-//! Logging macros.
-//!
-//! Every logging macro forwards to [`log`](crate::log), which is a no-op until
-//! the host has been installed, so a plugin may log at any time.
-
 #[macro_export]
 #[doc(hidden)]
 macro_rules! __log {

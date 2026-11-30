@@ -212,6 +212,8 @@ async fn run_instance(config: &Config) -> anyhow::Result<()> {
     &config.listen.join(", ")
   );
 
+  depot.load_plugins();
+
   depot.wait().await;
 
   Ok(())

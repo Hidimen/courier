@@ -20,8 +20,8 @@ pub struct RunArgs {
   /// Keep the generated artifacts instead of rolling them back.
   #[arg(long)]
   pub keep: bool,
-  /// Arguments forwarded to the spawned `courier` executable.
-  #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
+  /// Arguments forwarded to the spawned `courier` executable, after `--`.
+  #[arg(last = true, value_name = "ARGS")]
   pub args: Vec<String>,
 }
 

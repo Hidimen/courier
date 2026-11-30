@@ -8,6 +8,14 @@ pub enum LoadError {
   UnknownError(#[from] libloading::Error),
   #[error("Plugin seems to have been damaged, for no entry function found")]
   NoEntry,
+  #[error("Plugin seems to have been damaged, for no init function found")]
+  NoInit,
+  #[error("Plugin does not expose an API version")]
+  NoVersion,
+  #[error(
+    "Plugin API version mismatch: host expects {expected}, plugin reports {found}"
+  )]
+  VersionMismatch { expected: u32, found: u32 },
   #[error("Plugin returned an invalid vtable")]
   InvalidVtable,
 }
