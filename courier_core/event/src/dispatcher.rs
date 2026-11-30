@@ -186,9 +186,9 @@ impl Dispatcher {
 
   pub fn unregister(&self, id: ListenerId) {
     if let Some(mut list) = self.listeners.get_mut(&id.type_id) {
-      list.pop_if(|item| item.id == id);
+      list.retain(|item| item.id == id);
     } else if let Some(mut list) = self.async_listeners.get_mut(&id.type_id) {
-      list.pop_if(|item| item.id == id);
+      list.retain(|item| item.id == id);
     }
   }
 
