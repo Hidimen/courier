@@ -31,15 +31,17 @@ impl Depot {
   pub fn new(root: PathBuf, shutdown_timeout: usize) -> Self {
     let shutdown_handle = ShutdownHandle::new(shutdown_timeout);
     let plugin_dir = root.join("plugins");
-    let mut plugin_mgr = PluginManager::new(plugin_dir);
-    plugin_mgr.load_all().expect("Unable to load all plugins");
 
     Self {
       handles: JoinSet::new(),
-      plugin_manager: plugin_mgr,
+      plugin_manager: PluginManager::new(plugin_dir),
       shutdown_handle,
       metrics: Metrics { transport: "<Unknown>", protocol: "<Unknown>" },
     }
+  }
+
+  pub fn load_plugins(&mut self) {
+    self.plugin_manager.load_all().expect("Unable to load plugins");
   }
 
   pub fn run_stream<Pvd: StreamProvider>(
