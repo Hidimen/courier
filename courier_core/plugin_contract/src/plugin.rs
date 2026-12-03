@@ -1,6 +1,6 @@
-use std::ffi::*;
+use std::ffi::c_void;
 
-use crate::HostVTable;
+use crate::{HostVTable, string::OwnedString};
 
 /// Opaque pointer to the plugin instance owned by the plugin library.
 ///
@@ -18,9 +18,12 @@ pub type PluginVersionFunction = extern "C" fn() -> u32;
 
 #[repr(C)]
 pub struct PluginVTable {
-  pub name: *const c_char,
-  pub description: *const c_char,
-  pub version: *const c_char,
+  /// Plugin name; its ownership moves to the host with the vtable.
+  pub name: OwnedString,
+  /// One-line summary; its ownership moves to the host with the vtable.
+  pub description: OwnedString,
+  /// Plugin version; its ownership moves to the host with the vtable.
+  pub version: OwnedString,
   /// Instance the lifecycle hooks operate on.
   pub instance: PluginInstance,
   /// Missing hooks are reported as `None` instead of a null function pointer.

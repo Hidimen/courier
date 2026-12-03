@@ -1,8 +1,8 @@
-use std::{ffi::c_char, path::Path};
+use std::path::Path;
 
 use libloading::Library;
 use plugin_contract::{
-  API_VERSION, API_VERSION_SYMBOL, PluginVTable,
+  API_VERSION, API_VERSION_SYMBOL,
   plugin::{PluginInitFunction, PluginRegisterFunction, PluginVersionFunction},
 };
 
@@ -30,23 +30,25 @@ pub fn load_plugin_module(path: &Path) -> Result<Module, LoadError> {
     unsafe { library.get::<PluginInitFunction>(b"__courier_plugin_init\0") }
       .map_err(|_| LoadError::NoInit)?;
 
-  let vtable = entry();
-  validate(&vtable)?;
+  let mut vtable = entry();
 
-  let (Some(on_load), Some(destroy)) = (vtable.on_load, vtable.destroy) else {
+  let Some(on_load) = vtable.on_load else {
     return Err(LoadError::InvalidVtable);
   };
 
-  let (name, description, version) = match metadata(&vtable) {
-    Ok(metadata) => metadata,
-    Err(error) => {
-      // The entry point already leaked the instance, so the host is the only
-      // owner left to release it.
-      // SAFETY: the hooks were validated and the instance is live.
-      unsafe { destroy(vtable.instance) };
-      return Err(error);
-    },
-  };
+  if vtable.on_unload.is_none()
+    || vtable.destroy.is_none()
+    || vtable.instance.is_null()
+  {
+    return Err(LoadError::InvalidVtable);
+  }
+
+  // Taking the metadata over moves the buffers the plugin allocated into the
+  // host without copying a single byte. The vtable keeps empty placeholders:
+  // the host never reads them again after this point.
+  let name = std::mem::take(&mut vtable.name).into_string();
+  let description = std::mem::take(&mut vtable.description).into_string();
+  let version = std::mem::take(&mut vtable.version).into_string();
 
   let host = new_host(&name);
 
@@ -54,40 +56,8 @@ pub fn load_plugin_module(path: &Path) -> Result<Module, LoadError> {
   // borrows it for the duration of the call.
   unsafe { init(&*host) };
 
-  // SAFETY: the hook was validated and the instance is live.
+  // SAFETY: the hook is present and the instance is live.
   unsafe { on_load(vtable.instance) };
 
   Ok(Module::new(name, description, version, vtable, host, library))
-}
-
-/// Rejects vtables whose metadata or lifecycle hooks are missing.
-fn validate(vtable: &PluginVTable) -> Result<(), LoadError> {
-  let metadata_ok = !vtable.name.is_null()
-    && !vtable.description.is_null()
-    && !vtable.version.is_null()
-    && !vtable.instance.is_null();
-
-  let hooks_ok = vtable.on_load.is_some()
-    && vtable.on_unload.is_some()
-    && vtable.destroy.is_some();
-
-  if metadata_ok && hooks_ok { Ok(()) } else { Err(LoadError::InvalidVtable) }
-}
-
-fn metadata(
-  vtable: &PluginVTable,
-) -> Result<(String, String, String), LoadError> {
-  Ok((
-    copy_str(vtable.name)?,
-    copy_str(vtable.description)?,
-    copy_str(vtable.version)?,
-  ))
-}
-
-fn copy_str(value: *const c_char) -> Result<String, LoadError> {
-  if value.is_null() {
-    return Err(LoadError::InvalidVtable);
-  }
-
-  Ok(unsafe { std::ffi::CStr::from_ptr(value) }.to_string_lossy().into_owned())
 }

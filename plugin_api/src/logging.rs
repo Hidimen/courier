@@ -6,7 +6,7 @@ macro_rules! __log {
   };
 
   ($level:expr; $($fmt:tt)+) => {
-    $crate::log($level, &::std::format!($($fmt)+))
+    $crate::log($level, ::std::format!($($fmt)+))
   };
 }
 

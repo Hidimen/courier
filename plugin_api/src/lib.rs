@@ -46,7 +46,7 @@ mod vtable;
 pub use host::{Host, InitError, init, log};
 pub use level::Level;
 pub use plugin::{Plugin, PluginInner};
-pub use plugin_contract::{API_VERSION, HostVTable, PluginVTable};
+pub use plugin_contract::{API_VERSION, HostVTable, OwnedString, PluginVTable};
 pub use plugin_macro::plugin;
 
 #[doc(hidden)]

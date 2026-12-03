@@ -1,10 +1,6 @@
-use std::{
-  ffi::{CString, c_void},
-  fmt,
-  sync::OnceLock,
-};
+use std::{ffi::c_void, fmt, sync::OnceLock};
 
-use plugin_contract::{HostVTable, logging::Log};
+use plugin_contract::{HostVTable, OwnedString, logging::Log};
 
 use crate::Level;
 
@@ -24,7 +20,7 @@ static HOST: OnceLock<Host> = OnceLock::new();
 /// assert!(Host::instance().is_none());
 /// ```
 pub struct Host {
-  userdata: *mut c_void,
+  context: *mut c_void,
   log: Log,
 }
 
@@ -42,20 +38,16 @@ impl Host {
 
   /// Sends `msg` to the host at `level`.
   ///
-  /// The message is copied into a NUL-terminated buffer for the call only; the
-  /// host contract requires the host to copy the bytes before returning, so the
-  /// buffer never outlives this function.
-  ///
-  /// Messages containing an interior NUL byte cannot cross the C boundary and
-  /// are dropped.
-  pub fn log(&self, level: Level, msg: &str) {
-    let Ok(msg) = CString::new(msg) else {
-      return;
-    };
+  /// The message is moved into a [`OwnedString`] for the call: the host owns
+  /// the buffer afterwards and releases it, so a [`String`] is not copied
+  /// again and messages may contain any byte, including an interior NUL.
+  pub fn log(&self, level: Level, msg: impl Into<String>) {
+    let msg = OwnedString::from(msg.into());
 
     // SAFETY: both the context and the callback come from the host, which
-    // guarantees they stay callable while this plugin is loaded.
-    unsafe { (self.log)(self.userdata, level as u32, msg.as_ptr()) };
+    // guarantees they stay callable while this plugin is loaded. Ownership of
+    // `msg` moves to the host with the call.
+    unsafe { (self.log)(self.context, level as u32, msg) };
   }
 }
 
@@ -73,12 +65,13 @@ impl Host {
 ///
 /// ```rust
 /// unsafe extern "C" fn sink(
-///   _userdata: *mut std::ffi::c_void, _level: u32, _msg: *const std::ffi::c_char,
+///   _context: *mut std::ffi::c_void, _level: u32,
+///   _msg: plugin_api::OwnedString,
 /// ) {
 /// }
 ///
 /// let vtable = plugin_api::HostVTable {
-///   userdata: std::ptr::null_mut(),
+///   context: std::ptr::null_mut(),
 ///   log: sink,
 /// };
 ///
@@ -89,12 +82,12 @@ pub fn init(vtable: &HostVTable) -> Result<(), InitError> {
   // Copy the callbacks and the context: the plugin must never retain the
   // vtable pointer it was handed, only the values it points to.
   HOST
-    .set(Host { userdata: vtable.userdata, log: vtable.log })
+    .set(Host { context: vtable.context, log: vtable.log })
     .map_err(|_| InitError::AlreadyInitialized)
 }
 
 /// Sends `msg` to the host, if one has been installed.
-pub fn log(level: Level, msg: &str) {
+pub fn log(level: Level, msg: impl Into<String>) {
   if let Some(host) = Host::instance() {
     host.log(level, msg);
   }
@@ -117,18 +110,20 @@ impl std::error::Error for InitError {}
 
 #[cfg(test)]
 mod tests {
-  use std::ffi::{c_char, c_void};
+  use std::ffi::c_void;
+
+  use plugin_contract::OwnedString;
 
   use super::*;
 
   unsafe extern "C" fn sink(
-    _userdata: *mut c_void, _level: u32, _msg: *const c_char,
+    _context: *mut c_void, _level: u32, _msg: OwnedString,
   ) {
   }
 
   #[test]
   fn init_installs_the_host_once() {
-    let vtable = HostVTable { userdata: std::ptr::null_mut(), log: sink };
+    let vtable = HostVTable { context: std::ptr::null_mut(), log: sink };
 
     assert_eq!(init(&vtable), Ok(()));
     assert!(Host::instance().is_some());
