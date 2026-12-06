@@ -137,9 +137,7 @@ impl Depot {
       }
     }
 
-    unsafe {
-      self.plugin_manager.unload_all();
-    }
+    self.plugin_manager.unload_all();
   }
 
   /// Returns the instance-wide (root) shutdown handle.

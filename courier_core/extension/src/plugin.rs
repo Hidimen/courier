@@ -3,7 +3,7 @@ mod host;
 pub(crate) mod loader;
 mod manager;
 mod module;
+mod router;
 
-pub use loader::load_plugin_module;
 pub use manager::PluginManager;
 pub use module::Module;

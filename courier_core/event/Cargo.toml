@@ -7,11 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros"] }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
 
 [dependencies]
 crossbeam-channel.workspace = true
-tokio = { workspace = true, features = ["macros", "sync"] }
+logger = { path = "../logger" }
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 tokio-util.workspace = true
 thiserror.workspace = true
 dashmap = "6.2.1"

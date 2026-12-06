@@ -1,42 +1,88 @@
+//! The services lent to one plugin.
+
 use std::ffi::c_void;
 
-use logger::{Level, Logger, Record};
-use plugin_contract::{HostVTable, OwnedString};
+use event::{Dispatcher, Dynamic};
+use logger::{Level as LogLevel, Logger, Record};
+use plugin_contract::{
+  HostApi, HostEvents, HostLogging, Level, OwnedBytes, OwnedString, Status,
+  StrRef,
+};
 
 const PREFIX: &str = "plugin";
 const FALLBACK_NAMESPACE: &str = "plugin";
 
-/// Host state a plugin's log callback needs, kept opaque to the plugin.
-struct Context {
+/// Host state a plugin's callbacks need, kept opaque to the plugin.
+pub(crate) struct HostState {
   namespace: &'static str,
+  source: String,
 }
 
-/// Builds the vtable handed to a single plugin.
+/// Builds the host services handed to a single plugin.
 ///
-/// The namespace and the context live for the process lifetime: log records are
-/// rendered asynchronously and may outlive the module that produced them.
-pub(crate) fn new_host(name: &str) -> Box<HostVTable> {
+/// The namespace is leaked on purpose: log records are rendered
+/// asynchronously and may outlive the module that produced them.
+pub(crate) fn build_host(name: &str) -> (Box<HostState>, HostApi) {
   let namespace: &'static str =
     Box::leak(format!("{PREFIX}/{name}").into_boxed_str());
-  let context = Box::into_raw(Box::new(Context { namespace }));
 
-  Box::new(HostVTable { context: context.cast(), log })
+  let state = Box::new(HostState { namespace, source: name.to_owned() });
+  let context = (&*state as *const HostState).cast_mut().cast();
+
+  let api = HostApi {
+    ctx: context,
+    logging: HostLogging { log },
+    events: HostEvents { emit },
+  };
+
+  (state, api)
 }
 
-unsafe extern "C" fn log(context: *mut c_void, level: u32, msg: OwnedString) {
+unsafe extern "C" fn log(ctx: *mut c_void, level: Level, msg: StrRef) {
   let Some(logger) = Logger::instance() else {
     return;
   };
 
-  let namespace = if context.is_null() {
+  let namespace = if ctx.is_null() {
     FALLBACK_NAMESPACE
   } else {
-    // SAFETY: `context` is the context leaked by `new_host`, which the plugin
-    // echoes back unchanged as the contract requires.
-    unsafe { (*context.cast::<Context>()).namespace }
+    // SAFETY: `ctx` is the context built by `build_host`, echoed back
+    // unchanged as the contract requires.
+    unsafe { (*ctx.cast::<HostState>()).namespace }
   };
 
-  // The plugin moved the buffer to the host; taking it over keeps the bytes
-  // without copying and lets the record own them until it is rendered.
-  logger.log(Record::new(Level::from(level), namespace, msg.into_string()));
+  // The text is lent to the host, which copies what it keeps.
+  let text = unsafe { msg.as_str() };
+
+  logger.log(Record::new(
+    LogLevel::from(level as u32),
+    namespace,
+    text.to_owned(),
+  ));
+}
+
+unsafe extern "C" fn emit(
+  ctx: *mut c_void, topic: OwnedString, payload: OwnedBytes,
+) -> Status {
+  let Some(bus) = Dispatcher::try_get_instance() else {
+    return Status::Unsupported;
+  };
+
+  let source = if ctx.is_null() {
+    None
+  } else {
+    // SAFETY: as in `log`.
+    Some(unsafe { (*ctx.cast::<HostState>()).source.clone() })
+  };
+
+  let event = Dynamic::new(topic.into_string(), payload.into_vec());
+  let event = match source {
+    Some(source) => event.with_source(source),
+    None => event,
+  };
+
+  match bus.emit(event) {
+    Ok(()) => Status::Ok,
+    Err(_) => Status::Failed,
+  }
 }

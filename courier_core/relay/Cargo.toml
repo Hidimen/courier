@@ -7,8 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-network = { path = "../network" }
-protocol = { path = "../protocol" }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "time"] }

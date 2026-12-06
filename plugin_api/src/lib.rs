@@ -1,20 +1,19 @@
+#![allow(clippy::type_complexity)]
 //! The API a plugin uses to talk to the Courier host.
 //!
-//! A plugin is a type implementing [`Plugin`], annotated with the [`plugin`]
-//! attribute. The attribute generates the entry points the host resolves: one
-//! hands over the plugin's [`PluginInner`], one reports the contract version
-//! and one installs the [`Host`]. Nothing in the author's code mentions the C
-//! ABI.
+//! A plugin is a type implementing [`Plugin`], annotated with the
+//! [`plugin`](crate::plugin) attribute. Everything crossing the ABI is
+//! generated; the author writes ordinary Rust:
 //!
 //! ```ignore
-//! use plugin_api::{Plugin, info};
+//! use plugin_api::{Plugin, event, info};
 //!
-//! struct Echo;
+//! struct Watcher;
 //!
 //! #[plugin_api::plugin]
-//! impl Plugin for Echo {
-//!   const NAME: &'static str = "echo";
-//!   const DESCRIPTION: &'static str = "Echoes every message back";
+//! impl Plugin for Watcher {
+//!   const NAME: &'static str = "watcher";
+//!   const DESCRIPTION: &'static str = "Watches the lifecycle";
 //!   const VERSION: &'static str = "0.1.0";
 //!
 //!   fn init() -> Self {
@@ -22,32 +21,40 @@
 //!   }
 //!
 //!   fn on_load(&mut self) {
-//!     info!("echo plugin loaded");
+//!     event::on(|event: &ServerStart| {
+//!       info!("server started at {}", event.time);
+//!     });
 //!   }
 //! }
 //! ```
 //!
-//! Once loaded, the plugin logs through the [`trace!`](crate::trace),
-//! [`debug!`](crate::debug), [`info!`](crate::info), [`warn!`](crate::warn),
-//! [`error!`](crate::error) and [`fatal!`](crate::fatal) macros.
-//!
-//! Everything in the raw contract ([`HostVTable`], [`PluginVTable`],
-//! [`plugin_contract::logging::Log`]) is re-exported, so a plugin only depends
-//! on this crate. The contract types stay `unsafe` to build by hand; this crate
-//! is the safe surface on top of them.
+//! The host handle is never part of the public surface: events go through
+//! [`event`], logs through the macros, and both are no-ops until the host
+//! installs itself.
 
-pub(crate) mod host;
-mod level;
+pub mod event;
+mod host;
 #[macro_use]
 mod logging;
 mod plugin;
-mod vtable;
 
-pub use host::{Host, InitError, init, log};
-pub use level::Level;
-pub use plugin::{Plugin, PluginInner};
-pub use plugin_contract::{API_VERSION, HostVTable, OwnedString, PluginVTable};
+pub use event::emit;
+pub use plugin::Plugin;
+pub use plugin_contract::{
+  ABI_VERSION, Level, OwnedBytes, OwnedString, PluginHooks, PluginInfo,
+  PluginVTable, ServerStart, ServerStop, Status, StrRef,
+};
 pub use plugin_macro::plugin;
 
 #[doc(hidden)]
-pub use vtable::__to_vtable;
+pub use event::plugin_events as __events;
+#[doc(hidden)]
+pub use host::install as __install_host;
+#[doc(hidden)]
+pub use plugin::{__create, __destroy, __info, __on_load, __on_unload};
+
+/// Forwards a record to the host; used by the logging macros.
+#[doc(hidden)]
+pub fn __log(level: Level, msg: impl Into<String>) {
+  host::log(level, &msg.into());
+}

@@ -1,14 +1,18 @@
+//! Services the host lends to a plugin.
+
 use std::ffi::c_void;
 
-use crate::logging::Log;
+use crate::{event::HostEvents, logging::HostLogging};
 
-/// Host services handed to a plugin at load time.
+/// Services handed to a plugin at creation time.
 ///
-/// The host owns the vtable and lends it to the plugin for as long as the
-/// plugin stays loaded. `context` is an opaque host context: the plugin must
-/// hand it back unchanged on every log call and must never dereference it.
+/// The host owns this value and keeps it alive from `create` until `destroy`.
+/// A plugin may store the pointer, but must not use it afterwards. `ctx` is
+/// the opaque per-plugin host state: the plugin passes it back unchanged and
+/// never dereferences it.
 #[repr(C)]
-pub struct HostVTable {
-  pub context: *mut c_void,
-  pub log: Log,
+pub struct HostApi {
+  pub ctx: *mut c_void,
+  pub logging: HostLogging,
+  pub events: HostEvents,
 }

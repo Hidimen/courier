@@ -1,37 +1,40 @@
 use std::io;
 
+use plugin_contract::Status;
 use thiserror::Error;
 
+/// Reports why a plugin library could not be loaded.
 #[derive(Debug, Error)]
 pub enum LoadError {
-  #[error("Unable to load library and error is unknown: {0}")]
-  UnknownError(#[from] libloading::Error),
-  #[error("Plugin seems to have been damaged, for no entry function found")]
+  #[error("unable to open the plugin library: {0}")]
+  Library(#[from] libloading::Error),
+  #[error("plugin does not export `courier_plugin_entry`")]
   NoEntry,
-  #[error("Plugin seems to have been damaged, for no init function found")]
-  NoInit,
-  #[error("Plugin does not expose an API version")]
-  NoVersion,
+  #[error("plugin returned an invalid vtable")]
+  InvalidVtable,
   #[error(
-    "Plugin API version mismatch: host expects {expected}, plugin reports {found}"
+    "plugin ABI mismatch: host expects {expected}, plugin reports {found}"
   )]
   VersionMismatch { expected: u32, found: u32 },
-  #[error("Plugin returned an invalid vtable")]
-  InvalidVtable,
+  #[error("plugin failed to create an instance")]
+  CreateFailed,
+  #[error("plugin hook failed: {0}")]
+  HookFailed(Status),
 }
 
+/// Reports why a plugin directory could not be scanned.
 #[derive(Debug, Error)]
 pub enum ManagerError {
-  #[error("Failed to load plugin module: {0}")]
+  #[error("failed to load plugin module: {0}")]
   FailToLoad(
     #[from]
     #[source]
     LoadError,
   ),
-  #[error("Path is not a directory")]
+  #[error("path is not a directory")]
   NotDirectory,
-  #[error("IO error: {0}")]
-  IO(
+  #[error("io error: {0}")]
+  Io(
     #[from]
     #[source]
     io::Error,

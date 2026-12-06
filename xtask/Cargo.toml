@@ -14,4 +14,3 @@ serde = { version = "1.0.229", features = ["derive"] }
 tokio = { version = "1.52.1", features = ["macros", "rt", "fs"] }
 toml = { version = "1.1.4", features = ["serde"] }
 clap = { version = "4.6.1", features = ["derive", "cargo"] }
-walkdir = "2.5.0"
