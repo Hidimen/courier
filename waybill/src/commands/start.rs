@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, path::PathBuf};
+use std::{net::SocketAddr, path::PathBuf, time::Instant};
 
 use anyhow::Context;
 use chrono::Local;
@@ -130,6 +130,9 @@ pub fn handle(args: StartArgs) -> anyhow::Result<()> {
 /// and the log records emitted while shutting down would be lost. They
 /// are flushed on every path, including a startup that failed.
 fn run(config: Config) -> anyhow::Result<()> {
+  // Start timer
+  let start = Instant::now();
+
   let runtime = tokio::runtime::Builder::new_multi_thread()
     .enable_all()
     .name("courier:runtime")
@@ -137,8 +140,8 @@ fn run(config: Config) -> anyhow::Result<()> {
     .build()
     .context("Unable to build Tokio runtime")?;
 
-  runtime.block_on(async {
-    let result = run_instance(&config).await;
+  runtime.block_on(async move {
+    let result = run_instance(&config, start).await;
 
     // The event bus comes first: its listeners may still log, and those
     // records are only written once the logger is flushed below.
@@ -155,16 +158,22 @@ fn run(config: Config) -> anyhow::Result<()> {
 
 /// Builds the instance described by `config` and drives it until every
 /// capability has drained.
-async fn run_instance(config: &Config) -> anyhow::Result<()> {
-  // Both singletons are installed before the first capability is spawned:
-  // the capabilities log through the plain logging macros and emit through
-  // the bus.
+async fn run_instance(config: &Config, timer: Instant) -> anyhow::Result<()> {
+  println!(
+    r#"
+                                _               
+   ___    ___    _   _   _ __  (_)   ___   _ __ 
+  / __|  / _ \  | | | | | '__| | |  / _ \ | '__|
+ | (__  | (_) | | |_| | | |    | | |  __/ | |   
+  \___|  \___/   \__,_| |_|    |_|  \___| |_|   
+
+An extensible, light-weight network server software.
+"#
+  );
+
   install_logger(&config.logger)?;
   event::Dispatcher::new(config.event.capacity).install();
 
-  // The registry resolves the selected builtin, binds one listener per
-  // capability and spawns its task; a listener that cannot be bound fails
-  // the whole startup, which the caller reports by exiting.
   let registry = crate::builtin::registry();
   let name = config.provider.as_deref().context("No builtin selected")?;
   let module =
@@ -206,7 +215,7 @@ async fn run_instance(config: &Config) -> anyhow::Result<()> {
   let metrics = depot.metrics();
   info!(
     namespace = "depot",
-    "Server runs on `{}` protocol provided by `{}` builtin module, based on `{}` transport",
+    "Server runs on {} protocol provided by {} builtin module, based on {} transport",
     metrics.protocol,
     module.name(),
     metrics.transport
@@ -235,7 +244,11 @@ async fn run_instance(config: &Config) -> anyhow::Result<()> {
     );
   }
 
+  info!(namespace = "depot", "Done in {} s", timer.elapsed().as_secs());
+
   depot.wait().await;
+
+  info!(namespace = "depot", "Server stopped");
 
   Ok(())
 }
