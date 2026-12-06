@@ -1,6 +1,6 @@
-use std::{fs::read_dir, path::PathBuf, sync::Arc};
+use std::{fs::read_dir, mem::take, path::PathBuf, sync::Arc};
 
-use logger::error;
+use logger::{error, info};
 
 use crate::plugin::{
   error::ManagerError, loader::load_plugin_module, module::Module,
@@ -61,7 +61,13 @@ impl PluginManager {
         .unwrap_or(false)
       {
         match load_plugin_module(&path, &self.router) {
-          Ok(module) => self.modules.push(module),
+          Ok(module) => {
+            info!(
+              namespace = "plugin",
+              "Loaded plugin {}, version {}", &module.name, &module.version
+            );
+            self.modules.push(module)
+          },
           Err(failure) => {
             error!(
               namespace = "plugin",
@@ -99,7 +105,12 @@ impl PluginManager {
 
   /// Unloads every plugin module.
   pub fn unload_all(&mut self) {
-    self.modules.clear();
+    for module in take(&mut self.modules) {
+      info!(
+        namespace = "plugin",
+        "Unloaded plugin {}, version {}", module.name, module.version
+      );
+    }
   }
 }
 
