@@ -244,7 +244,7 @@ An extensible, light-weight network server software.
     );
   }
 
-  info!(namespace = "depot", "Done in {} s", timer.elapsed().as_secs());
+  info!(namespace = "depot", "Done in {} ms", timer.elapsed().as_millis());
 
   depot.wait().await;
 
