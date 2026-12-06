@@ -1,21 +1,41 @@
-use std::{fs::read_dir, mem::take, path::PathBuf};
+use std::{fs::read_dir, path::PathBuf, sync::Arc};
 
 use logger::error;
 
-use crate::plugin::{Module, error::ManagerError, load_plugin_module};
+use crate::plugin::{
+  error::ManagerError, loader::load_plugin_module, module::Module,
+  router::EventRouter,
+};
 
-#[derive(Default)]
+/// Loads and unloads the plugin modules of one instance.
 pub struct PluginManager {
   target_dir: PathBuf,
   modules: Vec<Module>,
+  router: Arc<EventRouter>,
+  installed: bool,
 }
 
 impl PluginManager {
+  /// Creates a manager that scans `target_dir` for plugin libraries.
   pub fn new(target_dir: PathBuf) -> Self {
-    Self { target_dir, modules: Vec::new() }
+    Self {
+      target_dir,
+      modules: Vec::new(),
+      router: Arc::new(EventRouter::new()),
+      installed: false,
+    }
   }
 
+  /// Loads every plugin library in the target directory.
+  ///
+  /// A library that fails to load is logged and skipped; the remaining ones
+  /// still load. The event router is hooked into the bus on the first call.
   pub fn load_all(&mut self) -> Result<(), ManagerError> {
+    if !self.installed {
+      self.router.install();
+      self.installed = true;
+    }
+
     if !self.target_dir.exists() {
       return Ok(());
     }
@@ -25,7 +45,8 @@ impl PluginManager {
     }
 
     let read_dir = read_dir(&self.target_dir)?;
-    for item in read_dir.into_iter() {
+
+    for item in read_dir {
       let item = item?;
       let path = item.path();
 
@@ -35,20 +56,19 @@ impl PluginManager {
 
       if path
         .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case(dylib_extension()))
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.eq_ignore_ascii_case(dylib_extension()))
         .unwrap_or(false)
       {
-        match load_plugin_module(&path) {
+        match load_plugin_module(&path, &self.router) {
           Ok(module) => self.modules.push(module),
-          Err(e) => {
+          Err(failure) => {
             error!(
               namespace = "plugin",
               "Unable to load plugin({}): {}",
               path.display(),
-              e
+              failure
             );
-            continue;
           },
         }
       }
@@ -57,13 +77,29 @@ impl PluginManager {
     Ok(())
   }
 
-  /// Unload all registered plugin modules.
+  /// Unloads the plugin named `name`, if it is loaded.
   ///
-  /// # Safety
-  /// To ensure that no dangling pointers used or stored after uninstallation.
-  /// If they exist, UB is unavoidable.
-  pub unsafe fn unload_all(&mut self) {
-    take(&mut self.modules);
+  /// A failing unload hook is logged; the instance is released either way.
+  pub fn unload(&mut self, name: &str) {
+    self.modules.retain_mut(|module| {
+      if module.name != name {
+        return true;
+      }
+
+      if let Err(status) = module.shutdown() {
+        error!(
+          namespace = "plugin",
+          "Plugin `{}` failed to unload: {status}", module.name
+        );
+      }
+
+      false
+    });
+  }
+
+  /// Unloads every plugin module.
+  pub fn unload_all(&mut self) {
+    self.modules.clear();
   }
 }
 

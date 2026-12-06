@@ -1,33 +1,55 @@
+//! The static description a plugin exports.
+
 use std::ffi::c_void;
 
-use crate::{HostVTable, string::OwnedString};
+use crate::{
+  abi::{Status, StrRef},
+  event::PluginEvents,
+  host::HostApi,
+};
 
-/// Opaque pointer to the plugin instance owned by the plugin library.
+/// An opaque plugin instance created by the host.
 ///
-/// The host never dereferences it: it only hands it back to the lifecycle
-/// hooks, which know what the pointer refers to. The plugin keeps the instance
-/// alive until `destroy` releases it.
+/// The host never dereferences it: it only hands it back to the callbacks,
+/// which know what it refers to. The plugin releases it through `destroy`.
 pub type PluginInstance = *mut c_void;
 
-pub type PluginRegisterFunction = extern "C" fn() -> PluginVTable;
-
-pub type PluginInitFunction = unsafe extern "C" fn(*const HostVTable);
-
-/// Reports the contract version the plugin was compiled against.
-pub type PluginVersionFunction = extern "C" fn() -> u32;
-
+/// Identity a plugin reports to the host.
+///
+/// Every string is borrowed from the plugin's static data and stays valid for
+/// as long as the library is loaded; the host copies what it keeps.
 #[repr(C)]
-pub struct PluginVTable {
-  /// Plugin name; its ownership moves to the host with the vtable.
-  pub name: OwnedString,
-  /// One-line summary; its ownership moves to the host with the vtable.
-  pub description: OwnedString,
-  /// Plugin version; its ownership moves to the host with the vtable.
-  pub version: OwnedString,
-  /// Instance the lifecycle hooks operate on.
-  pub instance: PluginInstance,
-  /// Missing hooks are reported as `None` instead of a null function pointer.
-  pub on_load: Option<unsafe extern "C" fn(instance: PluginInstance)>,
-  pub on_unload: Option<unsafe extern "C" fn(instance: PluginInstance)>,
-  pub destroy: Option<unsafe extern "C" fn(instance: PluginInstance)>,
+#[derive(Clone, Copy)]
+pub struct PluginInfo {
+  pub name: StrRef,
+  pub version: StrRef,
+  pub description: StrRef,
 }
+
+/// Lifecycle callbacks a plugin may implement.
+///
+/// A missing callback is `None`; the host never calls a null pointer.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PluginHooks {
+  pub load: Option<unsafe extern "C" fn(instance: PluginInstance) -> Status>,
+  pub unload: Option<unsafe extern "C" fn(instance: PluginInstance) -> Status>,
+}
+
+/// Everything the host needs to run a plugin.
+///
+/// The value is static data owned by the plugin library: the host copies the
+/// fields it needs and never frees it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PluginVTable {
+  pub abi_version: u32,
+  pub info: unsafe extern "C" fn() -> PluginInfo,
+  pub create: unsafe extern "C" fn(host: *const HostApi) -> PluginInstance,
+  pub destroy: unsafe extern "C" fn(instance: PluginInstance),
+  pub hooks: PluginHooks,
+  pub events: PluginEvents,
+}
+
+/// Signature of the symbol every plugin exports.
+pub type PluginEntry = unsafe extern "C" fn() -> *const PluginVTable;

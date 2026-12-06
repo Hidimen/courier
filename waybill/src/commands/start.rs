@@ -4,7 +4,7 @@ use anyhow::Context;
 use chrono::Local;
 use clap::{Args, ValueEnum};
 use depot::{Config, Depot, config::RunningKind};
-use event::events::ServerStop;
+use event::events::{ServerStart, ServerStop};
 use extension::builtin::Module;
 use logger::{
   DefaultFormatter, Level, PrettyFormatter, flows::ConsoleFlow, info,
@@ -179,13 +179,19 @@ async fn run_instance(config: &Config) -> anyhow::Result<()> {
   let shutdown = shutdown_handle.clone();
   tokio::spawn(async move {
     depot::wait_for_termination().await;
-    if let Some(bus) = event::Dispatcher::try_get_instance() {
-      bus.emit(ServerStop {
+    if let Some(bus) = event::Dispatcher::try_get_instance()
+      && let Err(error) = bus.emit(ServerStop {
         time: {
           let now = Local::now();
           now.timestamp_millis()
         },
-      });
+      })
+    {
+      logger::error!(
+        namespace = "depot",
+        "Unable to emit `ServerStop`: {}",
+        error
+      );
     }
     shutdown.shutdown();
 
@@ -213,6 +219,21 @@ async fn run_instance(config: &Config) -> anyhow::Result<()> {
   );
 
   depot.load_plugins();
+
+  if let Some(bus) = event::Dispatcher::try_get_instance()
+    && let Err(error) = bus.emit(ServerStart {
+      time: {
+        let now = Local::now();
+        now.timestamp_millis()
+      },
+    })
+  {
+    logger::error!(
+      namespace = "depot",
+      "Unable to emit `ServerStop`: {}",
+      error
+    );
+  }
 
   depot.wait().await;
 

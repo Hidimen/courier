@@ -2,11 +2,11 @@
 #[doc(hidden)]
 macro_rules! __log {
   ($level:expr; $msg:literal) => {
-    $crate::log($level, $msg)
+    $crate::__log($level, $msg)
   };
 
   ($level:expr; $($fmt:tt)+) => {
-    $crate::log($level, ::std::format!($($fmt)+))
+    $crate::__log($level, ::std::format!($($fmt)+))
   };
 }
 

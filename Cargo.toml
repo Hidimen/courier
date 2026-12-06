@@ -12,7 +12,6 @@ authors = ["Courier Team"]
 [workspace.dependencies]
 tokio = "1.52.1"
 tokio-util = "0.7.19"
-tokio-mpmc = "0.2.4"
 thiserror = "2.0.18"
 crossbeam-channel = "0.5.15"
 anyhow = "1.0.104"

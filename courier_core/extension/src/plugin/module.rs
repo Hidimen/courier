@@ -1,59 +1,91 @@
-use std::marker::PhantomData;
+use std::{ffi::c_void, marker::PhantomData, sync::Arc};
 
 use libloading::Library;
-use plugin_contract::{HostVTable, PluginVTable};
+use logger::error;
+use plugin_contract::{HostApi, PluginVTable, Status};
+
+use crate::plugin::{host::HostState, router::EventRouter};
 
 /// A plugin module loaded from a shared library.
 ///
-/// The module owns the library handle and the host vtable handed to the
-/// plugin, so every symbol and callback taken from the plugin stays valid for
-/// as long as the module lives. It also keeps the plugin vtable, whose instance
-/// pointer the lifecycle hooks operate on: dropping the module runs the
-/// plugin's `on_unload` hook and releases the instance while the library is
-/// still mapped, then unmaps it.
+/// The module owns the library handle, the host services lent to the plugin
+/// and the plugin instance, so every symbol and callback taken from the plugin
+/// stays valid for as long as the module lives. Dropping it without calling
+/// [`shutdown`](Self::shutdown) first is a best-effort fallback: the contract
+/// requires the unload hook to stop any thread the plugin started.
 pub struct Module {
   pub name: String,
   pub description: String,
   pub version: String,
-  vtable: PluginVTable,
-  // Declared before the library so both are dropped only after the hooks ran.
-  _host: Box<HostVTable>,
-  _library: Library,
-  // The plugin state and its hooks are created and destroyed on the loading
-  // thread, so the module must not move across threads.
-  _not_send: PhantomData<*mut ()>,
+  pub(crate) vtable: PluginVTable,
+  pub(crate) instance: *mut c_void,
+  pub(crate) _state: Box<HostState>,
+  pub(crate) _host: Box<HostApi>,
+  pub(crate) router: Arc<EventRouter>,
+  pub(crate) entry_id: u64,
+  pub(crate) library: Option<Library>,
+  pub(crate) _not_send: PhantomData<*mut ()>,
 }
 
 impl Module {
-  pub(crate) fn new(
-    name: String, description: String, version: String, vtable: PluginVTable,
-    host: Box<HostVTable>, library: Library,
-  ) -> Self {
-    Self {
-      name,
-      description,
-      version,
-      vtable,
-      _host: host,
-      _library: library,
-      _not_send: PhantomData,
+  /// Stops event delivery, runs the unload hook, releases the instance and
+  /// unmaps the library.
+  ///
+  /// The order is part of the contract: once `detach` returns no callback can
+  /// be running, so the plugin may stop its threads in `on_unload` and the
+  /// instance is safe to destroy afterwards. Calling this more than once is a
+  /// no-op.
+  ///
+  /// # Errors
+  ///
+  /// Returns the status the unload hook reported; the instance is released
+  /// either way.
+  pub fn shutdown(&mut self) -> Result<(), Status> {
+    if self.instance.is_null() {
+      return Ok(());
+    }
+
+    self.router.detach(self.entry_id);
+
+    let instance = std::mem::replace(&mut self.instance, std::ptr::null_mut());
+    let mut status = Status::Ok;
+
+    if let Some(unload) = self.vtable.hooks.unload {
+      // SAFETY: the instance is live and the library stays mapped until the
+      // function returns.
+      let result = unsafe { unload(instance) };
+
+      if result != Status::Ok {
+        status = result;
+      }
+    }
+
+    // SAFETY: the instance comes from the plugin's `create` and is released
+    // exactly once, here.
+    unsafe { (self.vtable.destroy)(instance) };
+
+    // The library is unmapped only after the hooks ran and the instance was
+    // released.
+    self.library.take();
+
+    match status {
+      Status::Ok => Ok(()),
+      failure => Err(failure),
     }
   }
 }
 
 impl Drop for Module {
   fn drop(&mut self) {
-    let (Some(on_unload), Some(destroy)) =
-      (self.vtable.on_unload, self.vtable.destroy)
-    else {
+    if self.instance.is_null() {
       return;
-    };
+    }
 
-    // SAFETY: both hooks were validated at load time, the instance is live and
-    // the library stays mapped until this function returns.
-    unsafe {
-      on_unload(self.vtable.instance);
-      destroy(self.vtable.instance);
+    if let Err(status) = self.shutdown() {
+      error!(
+        namespace = "plugin",
+        "Plugin `{}` failed to unload: {status}", self.name
+      );
     }
   }
 }

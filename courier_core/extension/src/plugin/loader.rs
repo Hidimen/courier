@@ -1,63 +1,93 @@
-use std::path::Path;
+use std::{marker::PhantomData, path::Path, sync::Arc};
 
 use libloading::Library;
 use plugin_contract::{
-  API_VERSION, API_VERSION_SYMBOL,
-  plugin::{PluginInitFunction, PluginRegisterFunction, PluginVersionFunction},
+  ABI_VERSION, ENTRY_SYMBOL, PluginEntry, PluginVTable, Status,
 };
 
-use crate::plugin::{error::LoadError, host::new_host, module::Module};
+use crate::plugin::{
+  error::LoadError, host::build_host, module::Module, router::EventRouter,
+};
 
-pub fn load_plugin_module(path: &Path) -> Result<Module, LoadError> {
+/// Loads one plugin library and hands it to the router.
+///
+/// The library is validated before anything is called: the entry point must
+/// exist, the vtable must match the ABI version and the mandatory callbacks
+/// must be present. A plugin that fails its load hook is destroyed before the
+/// error is returned, so no instance is leaked.
+pub fn load_plugin_module(
+  path: &Path, router: &Arc<EventRouter>,
+) -> Result<Module, LoadError> {
   let library = unsafe { Library::new(path) }?;
 
-  // The version is checked before anything else: a plugin built against another
-  // contract layout would make every later read or call undefined.
-  let version =
-    unsafe { library.get::<PluginVersionFunction>(API_VERSION_SYMBOL) }
-      .map_err(|_| LoadError::NoVersion)?;
+  let entry = unsafe { library.get::<PluginEntry>(ENTRY_SYMBOL) }
+    .map_err(|_| LoadError::NoEntry)?;
 
-  let found = version();
-  if found != API_VERSION {
-    return Err(LoadError::VersionMismatch { expected: API_VERSION, found });
-  }
+  let vtable = unsafe { entry() };
 
-  let entry = unsafe {
-    library.get::<PluginRegisterFunction>(b"__courier_plugin_main\0")
-  }
-  .map_err(|_| LoadError::NoEntry)?;
-  let init =
-    unsafe { library.get::<PluginInitFunction>(b"__courier_plugin_init\0") }
-      .map_err(|_| LoadError::NoInit)?;
-
-  let mut vtable = entry();
-
-  let Some(on_load) = vtable.on_load else {
+  if vtable.is_null() {
     return Err(LoadError::InvalidVtable);
-  };
+  }
 
-  if vtable.on_unload.is_none()
-    || vtable.destroy.is_none()
-    || vtable.instance.is_null()
+  // SAFETY: the pointer is the static vtable the plugin owns for the whole
+  // lifetime of the library, which is kept alive by `library`.
+  let vtable: PluginVTable = unsafe { *vtable };
+
+  if vtable.abi_version != ABI_VERSION {
+    return Err(LoadError::VersionMismatch {
+      expected: ABI_VERSION,
+      found: vtable.abi_version,
+    });
+  }
+
+  if vtable.info as usize == 0
+    || vtable.create as usize == 0
+    || vtable.destroy as usize == 0
   {
     return Err(LoadError::InvalidVtable);
   }
 
-  // Taking the metadata over moves the buffers the plugin allocated into the
-  // host without copying a single byte. The vtable keeps empty placeholders:
-  // the host never reads them again after this point.
-  let name = std::mem::take(&mut vtable.name).into_string();
-  let description = std::mem::take(&mut vtable.description).into_string();
-  let version = std::mem::take(&mut vtable.version).into_string();
+  let info = unsafe { (vtable.info)() };
+  let name = unsafe { info.name.as_str() }.to_owned();
+  let version = unsafe { info.version.as_str() }.to_owned();
+  let description = unsafe { info.description.as_str() }.to_owned();
 
-  let host = new_host(&name);
+  if name.is_empty() {
+    return Err(LoadError::InvalidVtable);
+  }
 
-  // SAFETY: the host vtable outlives the plugin, and the entry point only
-  // borrows it for the duration of the call.
-  unsafe { init(&*host) };
+  let (state, api) = build_host(&name);
+  let host = Box::new(api);
 
-  // SAFETY: the hook is present and the instance is live.
-  unsafe { on_load(vtable.instance) };
+  let instance = unsafe { (vtable.create)(&*host) };
 
-  Ok(Module::new(name, description, version, vtable, host, library))
+  if instance.is_null() {
+    return Err(LoadError::CreateFailed);
+  }
+
+  if let Some(load) = vtable.hooks.load {
+    let status = unsafe { load(instance) };
+
+    if status != Status::Ok {
+      unsafe { (vtable.destroy)(instance) };
+
+      return Err(LoadError::HookFailed(status));
+    }
+  }
+
+  let entry_id = router.attach(&name, instance, vtable.events);
+
+  Ok(Module {
+    name,
+    description,
+    version,
+    vtable,
+    instance,
+    _state: state,
+    _host: host,
+    router: Arc::clone(router),
+    entry_id,
+    library: Some(library),
+    _not_send: PhantomData,
+  })
 }

@@ -10,13 +10,9 @@ license.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "time"] }
 thiserror.workspace = true
 marquage.workspace = true
-anyhow.workspace = true
-num_cpus = "1.17.0"
 bytes.workspace = true
-tokio-mpmc.workspace = true
 
 network = { path = "../network" }
-relay = { path = "../relay" }
 protocol = { path = "../protocol" }
 logger = { path = "../logger" }
 event = { path = "../event" }
