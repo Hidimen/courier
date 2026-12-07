@@ -1,6 +1,6 @@
 use std::io;
 
-use plugin_contract::Status;
+use abi::Status;
 use thiserror::Error;
 
 /// Reports why a plugin library could not be loaded.

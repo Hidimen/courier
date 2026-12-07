@@ -29,7 +29,7 @@ impl StrRef {
   /// # Examples
   ///
   /// ```rust
-  /// use plugin_contract::StrRef;
+  /// use abi::StrRef;
   ///
   /// let value = StrRef::from_static("hello");
   ///
@@ -44,7 +44,7 @@ impl StrRef {
   /// # Examples
   ///
   /// ```rust
-  /// use plugin_contract::StrRef;
+  /// use abi::StrRef;
   ///
   /// let value = StrRef::from_str("hello");
   ///
@@ -66,7 +66,7 @@ impl StrRef {
   /// # Examples
   ///
   /// ```rust
-  /// use plugin_contract::StrRef;
+  /// use abi::StrRef;
   ///
   /// let value = StrRef::from_static("hello");
   ///
@@ -105,7 +105,7 @@ impl BytesRef {
   /// # Examples
   ///
   /// ```rust
-  /// use plugin_contract::BytesRef;
+  /// use abi::BytesRef;
   ///
   /// let value = BytesRef::from_slice(b"ok");
   ///
@@ -127,7 +127,7 @@ impl BytesRef {
   /// ```rust
   /// use std::ptr;
   ///
-  /// use plugin_contract::BytesRef;
+  /// use abi::BytesRef;
   ///
   /// let empty = BytesRef { ptr: ptr::null(), len: 0 };
   ///
@@ -148,7 +148,7 @@ impl BytesRef {
 /// # Examples
 ///
 /// ```rust
-/// use plugin_contract::Status;
+/// use abi::Status;
 ///
 /// assert_eq!(Status::Ok as u32, 0);
 /// ```

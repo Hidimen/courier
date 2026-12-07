@@ -2,12 +2,12 @@
 
 use std::ffi::c_void;
 
-use event::{Dispatcher, Dynamic};
-use logger::{Level as LogLevel, Logger, Record};
-use plugin_contract::{
+use abi::{
   HostApi, HostEvents, HostLogging, Level, OwnedBytes, OwnedString, Status,
   StrRef,
 };
+use event::{Dispatcher, Dynamic};
+use logger::{Level as LogLevel, Logger, Record};
 
 const PREFIX: &str = "plugin";
 const FALLBACK_NAMESPACE: &str = "plugin";

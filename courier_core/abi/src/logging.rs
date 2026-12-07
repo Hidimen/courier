@@ -12,7 +12,7 @@ use crate::abi::StrRef;
 /// # Examples
 ///
 /// ```rust
-/// use plugin_contract::logging::Level;
+/// use abi::logging::Level;
 ///
 /// assert_eq!(Level::Info as u32, 2);
 /// assert!(Level::Warn > Level::Info);

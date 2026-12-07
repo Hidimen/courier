@@ -6,9 +6,7 @@
 
 use std::sync::OnceLock;
 
-use plugin_contract::{
-  HostApi, Level, OwnedBytes, OwnedString, Status, StrRef,
-};
+use abi::{HostApi, Level, OwnedBytes, OwnedString, Status, StrRef};
 
 /// Wrapper that makes the raw host pointer storable in a static.
 struct Api(*const HostApi);

@@ -8,5 +8,5 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-plugin_contract = { path = "../courier_core/plugin_contract" }
+abi = { path = "../courier_core/abi" }
 plugin_macro = { path = "../macros/plugin_macro" }

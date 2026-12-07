@@ -10,7 +10,7 @@ use std::{
   },
 };
 
-use plugin_contract::Status;
+use abi::Status;
 
 type Handler = Arc<dyn Fn(&dyn Any) + Send + Sync>;
 
@@ -108,11 +108,11 @@ macro_rules! __define_events {
       #[doc(hidden)]
       pub unsafe extern "C" fn $slot(
         _instance: *mut c_void,
-        event: ::plugin_contract::$name,
-      ) -> ::plugin_contract::Status {
+        event: ::abi::$name,
+      ) -> ::abi::Status {
         dispatch(&event);
 
-        ::plugin_contract::Status::Ok
+        ::abi::Status::Ok
       }
     )*
 
@@ -121,15 +121,15 @@ macro_rules! __define_events {
     /// Every slot is populated: whether a handler is registered is known at
     /// run time, not at compile time.
     #[doc(hidden)]
-    pub const fn plugin_events() -> ::plugin_contract::PluginEvents {
-      ::plugin_contract::PluginEvents {
+    pub const fn plugin_events() -> ::abi::PluginEvents {
+      ::abi::PluginEvents {
         $($slot: Some($slot),)*
       }
     }
   };
 }
 
-::plugin_contract::for_each_event!(__define_events);
+::abi::for_each_event!(__define_events);
 
 /// Triggers an event from a plugin.
 ///
