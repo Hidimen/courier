@@ -20,7 +20,7 @@ use std::{fmt, mem::ManuallyDrop, slice};
 /// # Examples
 ///
 /// ```rust
-/// use plugin_contract::OwnedBytes;
+/// use abi::OwnedBytes;
 ///
 /// let owned = OwnedBytes::from(vec![1, 2, 3]);
 ///
@@ -43,7 +43,7 @@ impl OwnedBytes {
   /// # Examples
   ///
   /// ```rust
-  /// use plugin_contract::OwnedBytes;
+  /// use abi::OwnedBytes;
   ///
   /// let owned = OwnedBytes::from(vec![1, 2, 3]);
   ///
@@ -62,7 +62,7 @@ impl OwnedBytes {
   /// # Examples
   ///
   /// ```rust
-  /// use plugin_contract::OwnedBytes;
+  /// use abi::OwnedBytes;
   ///
   /// let owned = OwnedBytes::from(vec![1, 2, 3]);
   ///
@@ -85,7 +85,7 @@ impl OwnedBytes {
   /// # Examples
   ///
   /// ```rust
-  /// use plugin_contract::OwnedBytes;
+  /// use abi::OwnedBytes;
   ///
   /// assert_eq!(OwnedBytes::from(vec![1, 2, 3]).len(), 3);
   /// ```
@@ -98,7 +98,7 @@ impl OwnedBytes {
   /// # Examples
   ///
   /// ```rust
-  /// use plugin_contract::OwnedBytes;
+  /// use abi::OwnedBytes;
   ///
   /// assert!(OwnedBytes::from(Vec::new()).is_empty());
   /// ```

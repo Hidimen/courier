@@ -38,12 +38,12 @@ mod host;
 mod logging;
 mod plugin;
 
-pub use event::emit;
-pub use plugin::Plugin;
-pub use plugin_contract::{
+pub use abi::{
   ABI_VERSION, Level, OwnedBytes, OwnedString, PluginHooks, PluginInfo,
   PluginVTable, ServerStart, ServerStop, Status, StrRef,
 };
+pub use event::emit;
+pub use plugin::Plugin;
 pub use plugin_macro::plugin;
 
 #[doc(hidden)]

@@ -13,4 +13,4 @@ libloading = "0.9.1"
 
 logger = { path = "../logger" }
 event = { path = "../event" }
-plugin_contract = { path = "../plugin_contract" }
+abi = { path = "../abi" }

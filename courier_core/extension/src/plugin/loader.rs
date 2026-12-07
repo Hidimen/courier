@@ -1,9 +1,7 @@
 use std::{marker::PhantomData, path::Path, sync::Arc};
 
+use abi::{ABI_VERSION, ENTRY_SYMBOL, PluginEntry, PluginVTable, Status};
 use libloading::Library;
-use plugin_contract::{
-  ABI_VERSION, ENTRY_SYMBOL, PluginEntry, PluginVTable, Status,
-};
 
 use crate::plugin::{
   error::LoadError, host::build_host, module::Module, router::EventRouter,

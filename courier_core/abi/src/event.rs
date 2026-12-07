@@ -50,7 +50,7 @@ macro_rules! define_events {
 ///   };
 /// }
 ///
-/// assert_eq!(plugin_contract::for_each_event!(count), 2);
+/// assert_eq!(abi::for_each_event!(count), 2);
 /// ```
 #[macro_export]
 macro_rules! for_each_event {

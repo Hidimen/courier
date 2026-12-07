@@ -21,7 +21,7 @@ use std::{fmt, mem::ManuallyDrop, slice, str};
 /// # Examples
 ///
 /// ```rust
-/// use plugin_contract::OwnedString;
+/// use abi::OwnedString;
 ///
 /// let owned = OwnedString::from(String::from("hello"));
 /// assert_eq!(owned.as_str(), "hello");
@@ -46,7 +46,7 @@ impl OwnedString {
   /// # Examples
   ///
   /// ```rust
-  /// use plugin_contract::OwnedString;
+  /// use abi::OwnedString;
   ///
   /// let owned = OwnedString::from(String::from("hello"));
   /// assert_eq!(owned.as_str(), "hello");
@@ -67,7 +67,7 @@ impl OwnedString {
   /// # Examples
   ///
   /// ```rust
-  /// use plugin_contract::OwnedString;
+  /// use abi::OwnedString;
   ///
   /// let owned = OwnedString::from(String::from("hello"));
   /// assert_eq!(owned.into_string(), "hello");
@@ -89,7 +89,7 @@ impl OwnedString {
   /// # Examples
   ///
   /// ```rust
-  /// use plugin_contract::OwnedString;
+  /// use abi::OwnedString;
   ///
   /// let owned = OwnedString::from(String::from("hello"));
   /// assert_eq!(owned.len(), 5);
@@ -103,7 +103,7 @@ impl OwnedString {
   /// # Examples
   ///
   /// ```rust
-  /// use plugin_contract::OwnedString;
+  /// use abi::OwnedString;
   ///
   /// assert!(OwnedString::from(String::new()).is_empty());
   /// assert!(!OwnedString::from(String::from("x")).is_empty());
@@ -152,7 +152,7 @@ impl Default for OwnedString {
   /// # Examples
   ///
   /// ```rust
-  /// use plugin_contract::OwnedString;
+  /// use abi::OwnedString;
   ///
   /// let owned = OwnedString::default();
   /// assert!(owned.is_empty());

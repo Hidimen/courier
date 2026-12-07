@@ -5,7 +5,7 @@ use std::{
   panic::{AssertUnwindSafe, catch_unwind},
 };
 
-use plugin_contract::{HostApi, Level, PluginInfo, Status, StrRef};
+use abi::{HostApi, Level, PluginInfo, Status, StrRef};
 
 /// A plugin implemented as a type.
 ///

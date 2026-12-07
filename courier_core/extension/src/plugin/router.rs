@@ -8,15 +8,15 @@ use std::{
   },
 };
 
+use abi::{
+  PluginEvents, ServerStart as PluginServerStart,
+  ServerStop as PluginServerStop, Status,
+};
 use event::{
   Dispatcher,
   events::{ServerStart, ServerStop},
 };
 use logger::error;
-use plugin_contract::{
-  PluginEvents, ServerStart as PluginServerStart,
-  ServerStop as PluginServerStop, Status,
-};
 
 /// One plugin registered for event delivery.
 struct Entry {

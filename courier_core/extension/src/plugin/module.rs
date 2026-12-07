@@ -1,8 +1,8 @@
 use std::{ffi::c_void, marker::PhantomData, sync::Arc};
 
+use abi::{HostApi, PluginVTable, Status};
 use libloading::Library;
 use logger::error;
-use plugin_contract::{HostApi, PluginVTable, Status};
 
 use crate::plugin::{host::HostState, router::EventRouter};
 
