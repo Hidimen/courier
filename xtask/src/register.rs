@@ -336,7 +336,7 @@ fn dep_path(root: &Path, module: &BuiltinModule) -> String {
 ///
 /// ```text
 /// use depot::Depot;
-/// use extension::Registry;
+/// use extension::builtin::Registry;
 ///
 /// pub(crate) fn register_all(registry: &mut Registry<Depot>) {
 ///   echo::builtin_module_entry(registry);
@@ -442,7 +442,7 @@ tokio.workspace = true
     let source = render_modules(&[module("echo"), module("echo_udp")]);
 
     assert!(source.contains("use depot::Depot;"));
-    assert!(source.contains("use extension::Registry;"));
+    assert!(source.contains("use extension::builtin::Registry;"));
     assert!(source.contains(
       "pub(crate) fn register_all(registry: &mut Registry<Depot>) {"
     ));

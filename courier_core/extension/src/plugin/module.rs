@@ -1,10 +1,11 @@
 use std::{ffi::c_void, marker::PhantomData, sync::Arc};
 
-use abi::{HostApi, PluginVTable, Status};
+use abi::{PluginVTable, Status};
+use host_abi::HostService;
 use libloading::Library;
 use logger::error;
 
-use crate::plugin::{host::HostState, router::EventRouter};
+use crate::plugin::{host::PluginHostState, router::EventRouter};
 
 /// A plugin module loaded from a shared library.
 ///
@@ -19,8 +20,8 @@ pub struct Module {
   pub version: String,
   pub(crate) vtable: PluginVTable,
   pub(crate) instance: *mut c_void,
-  pub(crate) _state: Box<HostState>,
-  pub(crate) _host: Box<HostApi>,
+  pub(crate) _state: Box<PluginHostState>,
+  pub(crate) _host: Box<HostService>,
   pub(crate) router: Arc<EventRouter>,
   pub(crate) entry_id: u64,
   pub(crate) library: Option<Library>,

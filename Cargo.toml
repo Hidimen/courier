@@ -1,5 +1,13 @@
 [workspace]
-members = ["courier_core/*", "macros/*", "plugin_api", "waybill", "xtask"]
+members = [
+  "courier_core/*",
+  "macros/*",
+  "plugin_api",
+  "waybill",
+  "xtask",
+  "builtins/echo/api",
+  "builtins/echo/plugin_api",
+]
 resolver = "3"
 
 [workspace.package]

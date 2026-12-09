@@ -9,4 +9,5 @@ authors.workspace = true
 
 [dependencies]
 abi = { path = "../courier_core/abi" }
+host_abi = { path = "../courier_core/host_abi" }
 plugin_macro = { path = "../macros/plugin_macro" }

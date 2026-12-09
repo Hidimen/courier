@@ -1,88 +1,165 @@
 //! The services lent to one plugin.
 
-use std::ffi::c_void;
+use std::{ffi::c_void, sync::Arc};
 
 use abi::{
-  HostApi, HostEvents, HostLogging, Level, OwnedBytes, OwnedString, Status,
-  StrRef,
+  ABI_VERSION, InterfaceId, InterfaceRef, ServiceRegistration, Status,
 };
 use event::{Dispatcher, Dynamic};
+use host_abi::{
+  Events, EventsRegistration, HostService, Level, Logging, LoggingRegistration,
+};
 use logger::{Level as LogLevel, Logger, Record};
 
-const PREFIX: &str = "plugin";
-const FALLBACK_NAMESPACE: &str = "plugin";
+use crate::service::ServiceRegistry;
 
-/// Host state a plugin's callbacks need, kept opaque to the plugin.
-pub(crate) struct HostState {
+const PREFIX: &str = "plugin";
+
+/// Log records a plugin sends to the host.
+pub(crate) struct PluginLogger {
   namespace: &'static str,
+}
+
+impl Logging for PluginLogger {
+  fn log(&self, level: Level, msg: &str) {
+    let Some(logger) = Logger::instance() else {
+      return;
+    };
+
+    logger.log(Record::new(
+      LogLevel::from(level as u32),
+      self.namespace,
+      msg.to_owned(),
+    ));
+  }
+}
+
+/// Custom events a plugin publishes to the host.
+pub(crate) struct EventBridge {
   source: String,
 }
 
-/// Builds the host services handed to a single plugin.
-///
-/// The namespace is leaked on purpose: log records are rendered
-/// asynchronously and may outlive the module that produced them.
-pub(crate) fn build_host(name: &str) -> (Box<HostState>, HostApi) {
-  let namespace: &'static str =
-    Box::leak(format!("{PREFIX}/{name}").into_boxed_str());
+impl Events for EventBridge {
+  fn emit(&self, topic: &str, payload: &[u8]) -> Status {
+    let Some(bus) = Dispatcher::try_get_instance() else {
+      return Status::Unsupported;
+    };
 
-  let state = Box::new(HostState { namespace, source: name.to_owned() });
-  let context = (&*state as *const HostState).cast_mut().cast();
+    let event = Dynamic::new(topic.to_owned(), payload.to_vec())
+      .with_source(self.source.clone());
 
-  let api = HostApi {
-    ctx: context,
-    logging: HostLogging { log },
-    events: HostEvents { emit },
-  };
-
-  (state, api)
+    match bus.emit(event) {
+      Ok(()) => Status::Ok,
+      Err(_) => Status::Failed,
+    }
+  }
 }
 
-unsafe extern "C" fn log(ctx: *mut c_void, level: Level, msg: StrRef) {
-  let Some(logger) = Logger::instance() else {
-    return;
-  };
+/// Host state a plugin's callbacks need, kept opaque to the plugin.
+pub(crate) struct PluginHostState {
+  services: Arc<ServiceRegistry>,
+  logging: LoggingRegistration<PluginLogger>,
+  events: EventsRegistration<EventBridge>,
+}
 
-  let namespace = if ctx.is_null() {
-    FALLBACK_NAMESPACE
-  } else {
-    // SAFETY: `ctx` is the context built by `build_host`, echoed back
+impl PluginHostState {
+  /// Builds the host state handed to a single plugin.
+  ///
+  /// The namespace is leaked on purpose: log records are rendered
+  /// asynchronously and may outlive the module that produced them.
+  pub(crate) fn new(name: &str, services: Arc<ServiceRegistry>) -> Box<Self> {
+    let namespace: &'static str =
+      Box::leak(format!("{PREFIX}/{name}").into_boxed_str());
+
+    Box::new(Self {
+      services,
+      logging: LoggingRegistration::new(PluginLogger { namespace }),
+      events: EventsRegistration::new(EventBridge { source: name.to_owned() }),
+    })
+  }
+
+  /// Returns the root service handed to the plugin.
+  pub(crate) fn host_service(&self) -> HostService {
+    HostService {
+      abi_version: ABI_VERSION,
+      ctx: (self as *const Self).cast_mut().cast(),
+      resolve: Self::resolve,
+    }
+  }
+
+  unsafe extern "C" fn resolve(
+    ctx: *mut c_void, id: InterfaceId, out: *mut InterfaceRef,
+  ) -> Status {
+    if ctx.is_null() || out.is_null() {
+      return Status::Failed;
+    }
+
+    // SAFETY: `ctx` is the state pointer built by `host_service`, echoed back
     // unchanged as the contract requires.
-    unsafe { (*ctx.cast::<HostState>()).namespace }
-  };
+    let state = unsafe { &*ctx.cast::<Self>() };
 
-  // The text is lent to the host, which copies what it keeps.
-  let text = unsafe { msg.as_str() };
+    let interface = if id == host_abi::LOGGING_ID {
+      state.logging.interface()
+    } else if id == host_abi::EVENTS_ID {
+      state.events.interface()
+    } else {
+      return state.services.resolve(id, out);
+    };
 
-  logger.log(Record::new(
-    LogLevel::from(level as u32),
-    namespace,
-    text.to_owned(),
-  ));
+    if interface.header.is_null() {
+      return Status::Failed;
+    }
+
+    // SAFETY: the registration keeps the header alive.
+    let header = unsafe { &*interface.header };
+
+    if header.abi_version != ABI_VERSION || header.id != id {
+      return Status::Failed;
+    }
+
+    // SAFETY: the caller provided a valid `out` pointer.
+    unsafe { out.write(interface) };
+
+    Status::Ok
+  }
 }
 
-unsafe extern "C" fn emit(
-  ctx: *mut c_void, topic: OwnedString, payload: OwnedBytes,
-) -> Status {
-  let Some(bus) = Dispatcher::try_get_instance() else {
-    return Status::Unsupported;
-  };
+#[cfg(test)]
+mod tests {
+  use super::*;
 
-  let source = if ctx.is_null() {
-    None
-  } else {
-    // SAFETY: as in `log`.
-    Some(unsafe { (*ctx.cast::<HostState>()).source.clone() })
-  };
+  #[test]
+  fn resolves_the_per_plugin_services() {
+    let state = PluginHostState::new("demo", Arc::new(ServiceRegistry::new()));
+    let host = state.host_service();
 
-  let event = Dynamic::new(topic.into_string(), payload.into_vec());
-  let event = match source {
-    Some(source) => event.with_source(source),
-    None => event,
-  };
+    let mut out = std::mem::MaybeUninit::<InterfaceRef>::uninit();
+    let status = unsafe {
+      (host.resolve)(host.ctx, host_abi::LOGGING_ID, out.as_mut_ptr())
+    };
 
-  match bus.emit(event) {
-    Ok(()) => Status::Ok,
-    Err(_) => Status::Failed,
+    assert_eq!(status, Status::Ok);
+
+    let interface = unsafe { out.assume_init() };
+
+    assert!(!interface.header.is_null());
+    assert_eq!(unsafe { (*interface.header).id }, host_abi::LOGGING_ID);
+  }
+
+  #[test]
+  fn unknown_interfaces_are_unsupported() {
+    let state = PluginHostState::new("demo", Arc::new(ServiceRegistry::new()));
+    let host = state.host_service();
+
+    let mut out = std::mem::MaybeUninit::<InterfaceRef>::uninit();
+    let status = unsafe {
+      (host.resolve)(
+        host.ctx,
+        InterfaceId::from_name("test.missing"),
+        out.as_mut_ptr(),
+      )
+    };
+
+    assert_eq!(status, Status::Unsupported);
   }
 }

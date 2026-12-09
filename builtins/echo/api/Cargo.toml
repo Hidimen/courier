@@ -1,0 +1,14 @@
+[package]
+name = "echo_api"
+description = "Echo builtin interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+doc = false
+
+[dependencies]
+abi = { path = "../../../courier_core/abi" }

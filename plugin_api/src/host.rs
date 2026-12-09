@@ -6,10 +6,13 @@
 
 use std::sync::OnceLock;
 
-use abi::{HostApi, Level, OwnedBytes, OwnedString, Status, StrRef};
+use abi::{InterfaceClient, InterfaceId, InterfaceRef, Status};
+use host_abi::{
+  Events, EventsClient, HostService, Level, Logging, LoggingClient,
+};
 
 /// Wrapper that makes the raw host pointer storable in a static.
-struct Api(*const HostApi);
+struct Api(*const HostService);
 
 // SAFETY: the host guarantees the pointed-to value stays alive from `create`
 // until `destroy`, and the callbacks it contains are thread safe.
@@ -19,11 +22,11 @@ unsafe impl Sync for Api {}
 static API: OnceLock<Api> = OnceLock::new();
 
 /// Installs the host for this library; called once by the generated `create`.
-pub fn install(api: *const HostApi) {
+pub fn install(api: *const HostService) {
   let _ = API.set(Api(api));
 }
 
-fn api() -> Option<&'static HostApi> {
+fn api() -> Option<&'static HostService> {
   API.get().map(|api| {
     // SAFETY: `install` is only called with the pointer the host owns until
     // `destroy`, and the plugin never outlives that contract.
@@ -31,28 +34,53 @@ fn api() -> Option<&'static HostApi> {
   })
 }
 
-/// Sends a record to the host, if one has been installed.
-pub(crate) fn log(level: Level, msg: &str) {
+fn resolve_raw(id: InterfaceId) -> Result<InterfaceRef, Status> {
   let Some(api) = api() else {
-    return;
+    return Err(Status::Unsupported);
   };
 
-  let msg = StrRef::from_str(msg);
+  let mut out = std::mem::MaybeUninit::<InterfaceRef>::uninit();
+  let status = unsafe { (api.resolve)(api.ctx, id, out.as_mut_ptr()) };
 
-  // SAFETY: the callback and the context come from the host, which keeps them
-  // valid while this plugin is loaded; `msg` is borrowed for the call only.
-  unsafe { (api.logging.log)(api.ctx, level, msg) };
+  if status != Status::Ok {
+    return Err(status);
+  }
+
+  // SAFETY: `Status::Ok` means the host wrote a live interface.
+  Ok(unsafe { out.assume_init() })
+}
+
+/// Resolves one generated client.
+pub fn resolve<C: InterfaceClient>() -> Result<C, Status> {
+  let interface = resolve_raw(C::ID)?;
+
+  // SAFETY: the host keeps the interface alive while this plugin is loaded.
+  Ok(unsafe { C::from_raw(interface.this, interface.header) })
+}
+
+fn logging() -> Option<&'static LoggingClient> {
+  static LOGGING: OnceLock<Option<LoggingClient>> = OnceLock::new();
+
+  LOGGING.get_or_init(|| resolve::<LoggingClient>().ok()).as_ref()
+}
+
+fn events() -> Option<&'static EventsClient> {
+  static EVENTS: OnceLock<Option<EventsClient>> = OnceLock::new();
+
+  EVENTS.get_or_init(|| resolve::<EventsClient>().ok()).as_ref()
+}
+
+/// Sends a record to the host, if one has been installed.
+pub(crate) fn log(level: Level, msg: &str) {
+  if let Some(logging) = logging() {
+    logging.log(level, msg);
+  }
 }
 
 /// Hands a custom event to the host.
-pub(crate) fn emit(topic: &str, payload: Vec<u8>) -> Status {
-  let Some(api) = api() else {
-    return Status::Unsupported;
-  };
-
-  let topic = OwnedString::from(topic);
-  let payload = OwnedBytes::from(payload);
-
-  // SAFETY: as in `log`; ownership of both buffers moves to the host.
-  unsafe { (api.events.emit)(api.ctx, topic, payload) }
+pub(crate) fn emit(topic: &str, payload: &[u8]) -> Status {
+  match events() {
+    Some(events) => events.emit(topic, payload),
+    None => Status::Unsupported,
+  }
 }

@@ -4,6 +4,7 @@ use std::{
   any::{Any, TypeId},
   collections::HashMap,
   ffi::c_void,
+  fmt,
   sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicU64, Ordering},
@@ -74,18 +75,49 @@ pub fn off(id: u64) {
   }
 }
 
+/// Reports why a custom event could not be published.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmitError {
+  /// The host did not expose the events interface.
+  Unavailable,
+  /// The host rejected the event.
+  Failed,
+}
+
+impl fmt::Display for EmitError {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Unavailable => write!(formatter, "the host does not accept events"),
+      Self::Failed => write!(formatter, "the host rejected the event"),
+    }
+  }
+}
+
+impl std::error::Error for EmitError {}
+
 /// Publishes an event defined by the plugin.
 ///
-/// The topic and the payload move to the host, which owns and releases both.
+/// The host copies the topic and payload it keeps; the plugin may free them as
+/// soon as the call returns.
+///
 /// # Examples
 ///
 /// ```rust
-/// use plugin_api::{Status, event};
+/// use plugin_api::{EmitError, event};
 ///
-/// assert_eq!(event::emit("plugin:demo:ready", Vec::new()), Status::Unsupported);
+/// assert_eq!(
+///   event::emit("plugin:demo:ready", Vec::new()),
+///   Err(EmitError::Unavailable)
+/// );
 /// ```
-pub fn emit(topic: &str, payload: impl Into<Vec<u8>>) -> Status {
-  super::host::emit(topic, payload.into())
+pub fn emit(topic: &str, payload: impl Into<Vec<u8>>) -> Result<(), EmitError> {
+  let payload = payload.into();
+
+  match super::host::emit(topic, &payload) {
+    Status::Ok => Ok(()),
+    Status::Unsupported => Err(EmitError::Unavailable),
+    _ => Err(EmitError::Failed),
+  }
 }
 
 /// Runs every handler registered for the event's type.

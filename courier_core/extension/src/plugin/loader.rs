@@ -3,8 +3,12 @@ use std::{marker::PhantomData, path::Path, sync::Arc};
 use abi::{ABI_VERSION, ENTRY_SYMBOL, PluginEntry, PluginVTable, Status};
 use libloading::Library;
 
-use crate::plugin::{
-  error::LoadError, host::build_host, module::Module, router::EventRouter,
+use crate::{
+  plugin::{
+    error::LoadError, host::PluginHostState, module::Module,
+    router::EventRouter,
+  },
+  service::ServiceRegistry,
 };
 
 /// Loads one plugin library and hands it to the router.
@@ -14,7 +18,7 @@ use crate::plugin::{
 /// must be present. A plugin that fails its load hook is destroyed before the
 /// error is returned, so no instance is leaked.
 pub fn load_plugin_module(
-  path: &Path, router: &Arc<EventRouter>,
+  path: &Path, router: &Arc<EventRouter>, services: &Arc<ServiceRegistry>,
 ) -> Result<Module, LoadError> {
   let library = unsafe { Library::new(path) }?;
 
@@ -54,10 +58,11 @@ pub fn load_plugin_module(
     return Err(LoadError::InvalidVtable);
   }
 
-  let (state, api) = build_host(&name);
-  let host = Box::new(api);
+  let state = PluginHostState::new(&name, Arc::clone(services));
+  let host = Box::new(state.host_service());
 
-  let instance = unsafe { (vtable.create)(&*host) };
+  let instance =
+    unsafe { (vtable.create)((&*host as *const host_abi::HostService).cast()) };
 
   if instance.is_null() {
     return Err(LoadError::CreateFailed);

@@ -28,9 +28,19 @@
 //! }
 //! ```
 //!
-//! The host handle is never part of the public surface: events go through
-//! [`event`], logs through the macros, and both are no-ops until the host
-//! installs itself.
+//! The host handle, interface refs and VTable types are implementation
+//! details: plugins use [`event`], the logging macros and the Rust API crates
+//! of the interfaces they consume.
+//!
+//! ABI types are deliberately not reachable from the crate root:
+//!
+//! ```compile_fail
+//! use plugin_api::PluginVTable;
+//! ```
+//!
+//! ```compile_fail
+//! use plugin_api::services;
+//! ```
 
 pub mod event;
 mod host;
@@ -38,20 +48,30 @@ mod host;
 mod logging;
 mod plugin;
 
-pub use abi::{
-  ABI_VERSION, Level, OwnedBytes, OwnedString, PluginHooks, PluginInfo,
-  PluginVTable, ServerStart, ServerStop, Status, StrRef,
-};
-pub use event::emit;
+pub use abi::{ServerStart, ServerStop};
+pub use event::{EmitError, emit};
+pub use host_abi::Level;
 pub use plugin::Plugin;
 pub use plugin_macro::plugin;
 
+/// Runtime glue used by generated code and interface API crates.
+///
+/// Not part of the public plugin API: names here may change with the ABI.
 #[doc(hidden)]
-pub use event::plugin_events as __events;
-#[doc(hidden)]
-pub use host::install as __install_host;
-#[doc(hidden)]
-pub use plugin::{__create, __destroy, __info, __on_load, __on_unload};
+pub mod __private {
+  pub use abi::{
+    ABI_VERSION, InterfaceClient, PluginHooks, PluginInfo, PluginVTable,
+    Status, StrRef,
+  };
+  pub use host_abi::{EventsClient, LoggingClient};
+
+  pub use crate::event::plugin_events as __events;
+  pub use crate::host::install as __install_host;
+  pub use crate::host::resolve;
+  pub use crate::plugin::{
+    __create, __destroy, __info, __on_load, __on_unload,
+  };
+}
 
 /// Forwards a record to the host; used by the logging macros.
 #[doc(hidden)]

@@ -2,11 +2,7 @@
 
 use std::ffi::c_void;
 
-use crate::{
-  abi::{Status, StrRef},
-  event::PluginEvents,
-  host::HostApi,
-};
+use crate::{abi::Status, event::PluginEvents, string::StrRef};
 
 /// An opaque plugin instance created by the host.
 ///
@@ -45,7 +41,7 @@ pub struct PluginHooks {
 pub struct PluginVTable {
   pub abi_version: u32,
   pub info: unsafe extern "C" fn() -> PluginInfo,
-  pub create: unsafe extern "C" fn(host: *const HostApi) -> PluginInstance,
+  pub create: unsafe extern "C" fn(host: *const c_void) -> PluginInstance,
   pub destroy: unsafe extern "C" fn(instance: PluginInstance),
   pub hooks: PluginHooks,
   pub events: PluginEvents,

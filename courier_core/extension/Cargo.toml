@@ -14,3 +14,4 @@ libloading = "0.9.1"
 logger = { path = "../logger" }
 event = { path = "../event" }
 abi = { path = "../abi" }
+host_abi = { path = "../host_abi" }

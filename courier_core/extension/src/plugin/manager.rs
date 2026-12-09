@@ -2,9 +2,12 @@ use std::{fs::read_dir, mem::take, path::PathBuf, sync::Arc};
 
 use logger::{error, info};
 
-use crate::plugin::{
-  error::ManagerError, loader::load_plugin_module, module::Module,
-  router::EventRouter,
+use crate::{
+  plugin::{
+    error::ManagerError, loader::load_plugin_module, module::Module,
+    router::EventRouter,
+  },
+  service::ServiceRegistry,
 };
 
 /// Loads and unloads the plugin modules of one instance.
@@ -12,6 +15,7 @@ pub struct PluginManager {
   target_dir: PathBuf,
   modules: Vec<Module>,
   router: Arc<EventRouter>,
+  services: Arc<ServiceRegistry>,
   installed: bool,
 }
 
@@ -22,8 +26,14 @@ impl PluginManager {
       target_dir,
       modules: Vec::new(),
       router: Arc::new(EventRouter::new()),
+      services: Arc::new(ServiceRegistry::new()),
       installed: false,
     }
+  }
+
+  /// Returns the registry shared with every loaded plugin.
+  pub fn services(&self) -> Arc<ServiceRegistry> {
+    Arc::clone(&self.services)
   }
 
   /// Loads every plugin library in the target directory.
@@ -60,7 +70,7 @@ impl PluginManager {
         .map(|extension| extension.eq_ignore_ascii_case(dylib_extension()))
         .unwrap_or(false)
       {
-        match load_plugin_module(&path, &self.router) {
+        match load_plugin_module(&path, &self.router, &self.services) {
           Ok(module) => {
             info!(
               namespace = "plugin",

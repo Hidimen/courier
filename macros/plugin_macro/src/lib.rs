@@ -49,27 +49,27 @@ pub fn plugin(_attribute: TokenStream, item: TokenStream) -> TokenStream {
     #implementation
 
     #[doc(hidden)]
-    static __COURIER_PLUGIN_VTABLE: ::plugin_api::PluginVTable =
-      ::plugin_api::PluginVTable {
-        abi_version: ::plugin_api::ABI_VERSION,
-        info: ::plugin_api::__info::<#self_ty>,
-        create: ::plugin_api::__create::<#self_ty>,
-        destroy: ::plugin_api::__destroy::<#self_ty>,
-        hooks: ::plugin_api::PluginHooks {
+    static __COURIER_PLUGIN_VTABLE: ::plugin_api::__private::PluginVTable =
+      ::plugin_api::__private::PluginVTable {
+        abi_version: ::plugin_api::__private::ABI_VERSION,
+        info: ::plugin_api::__private::__info::<#self_ty>,
+        create: ::plugin_api::__private::__create::<#self_ty>,
+        destroy: ::plugin_api::__private::__destroy::<#self_ty>,
+        hooks: ::plugin_api::__private::PluginHooks {
           load: ::core::option::Option::Some(
-            ::plugin_api::__on_load::<#self_ty>,
+            ::plugin_api::__private::__on_load::<#self_ty>,
           ),
           unload: ::core::option::Option::Some(
-            ::plugin_api::__on_unload::<#self_ty>,
+            ::plugin_api::__private::__on_unload::<#self_ty>,
           ),
         },
-        events: ::plugin_api::__events(),
+        events: ::plugin_api::__private::__events(),
       };
 
     /// The entry point handing the plugin vtable to the host.
     #[unsafe(no_mangle)]
     pub extern "C" fn courier_plugin_entry()
-      -> *const ::plugin_api::PluginVTable {
+      -> *const ::plugin_api::__private::PluginVTable {
       &__COURIER_PLUGIN_VTABLE
     }
   }
