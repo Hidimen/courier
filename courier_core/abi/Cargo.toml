@@ -11,3 +11,4 @@ authors.workspace = true
 doc = false
 
 [dependencies]
+abi_macro = { path = "../../macros/abi_macro" }

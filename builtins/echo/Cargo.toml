@@ -13,6 +13,7 @@ doc = false
 thiserror = "2.0.18"
 anyhow = "1.0.104"
 
+echo_api = { path = "api" }
 extension = { path = "../../courier_core/extension" }
 depot = { path = "../../courier_core/depot" }
 relay = { path = "../../courier_core/relay" }

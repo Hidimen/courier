@@ -5,6 +5,18 @@ version = 4
 [[package]]
 name = "abi"
 version = "0.0.2-alpha.2"
+dependencies = [
+ "abi_macro",
+]
+
+[[package]]
+name = "abi_macro"
+version = "0.1.0-alpha.2"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "aho-corasick"
@@ -426,6 +438,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
+name = "echo_api"
+version = "0.1.0-alpha.2"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "echo_plugin"
+version = "0.1.0-alpha.2"
+dependencies = [
+ "echo_api",
+ "plugin_api",
+]
+
+[[package]]
 name = "encoding_rs"
 version = "0.8.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -474,6 +501,7 @@ version = "0.1.0-alpha.2"
 dependencies = [
  "abi",
  "event",
+ "host_abi",
  "libloading",
  "logger",
  "thiserror",
@@ -1592,6 +1620,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "host_abi"
+version = "0.1.0-alpha.2"
+dependencies = [
+ "abi",
+]
+
+[[package]]
 name = "human_format"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1925,6 +1960,7 @@ name = "plugin_api"
 version = "0.1.0-alpha.2"
 dependencies = [
  "abi",
+ "host_abi",
  "plugin_macro",
 ]
 

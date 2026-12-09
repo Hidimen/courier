@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 
-use crate::{OwnedBytes, OwnedString, Status};
+use crate::abi::Status;
 
 macro_rules! define_event {
   ($($name:ident { $($field:ident : $ty:ty),* $(,)? } => $slot:ident),* $(,)?) => {
@@ -64,17 +64,3 @@ macro_rules! for_each_event {
 
 for_each_event!(define_event);
 for_each_event!(define_events);
-
-/// The event service offered by the host.
-///
-/// `emit` publishes an event a plugin defines. The topic and payload buffers
-/// move to the host with the call: the plugin must not read or free them
-/// afterwards, and the host releases them with its own allocator.
-#[repr(C)]
-pub struct HostEvents {
-  pub emit: unsafe extern "C" fn(
-    ctx: *mut c_void,
-    topic: OwnedString,
-    payload: OwnedBytes,
-  ) -> Status,
-}

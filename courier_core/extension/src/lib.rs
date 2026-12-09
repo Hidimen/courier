@@ -19,3 +19,6 @@
 
 pub mod builtin;
 pub mod plugin;
+pub mod service;
+
+pub use service::{ServiceError, ServiceRegistry};

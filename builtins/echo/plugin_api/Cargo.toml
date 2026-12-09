@@ -1,0 +1,15 @@
+[package]
+name = "echo_plugin"
+description = "Plugin-facing API for the Echo builtin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+doc = false
+
+[dependencies]
+echo_api = { path = "../api" }
+plugin_api = { path = "../../../plugin_api" }

@@ -5,7 +5,8 @@ use std::{
   panic::{AssertUnwindSafe, catch_unwind},
 };
 
-use abi::{HostApi, Level, PluginInfo, Status, StrRef};
+use abi::{PluginInfo, Status, StrRef};
+use host_abi::{HostService, Level};
 
 /// A plugin implemented as a type.
 ///
@@ -54,7 +55,8 @@ pub trait Plugin: Send + 'static {
 
   /// Called by the host before the plugin library is unmapped.
   ///
-  /// The plugin must stop every thread it started here.
+  /// The framework does not create threads for a plugin. If the plugin starts
+  /// its own threads, it must stop them here.
   fn on_unload(&mut self) {}
 }
 
@@ -71,13 +73,13 @@ pub unsafe extern "C" fn __info<T: Plugin>() -> PluginInfo {
 /// Creates the plugin instance and installs the host for this library.
 #[doc(hidden)]
 pub unsafe extern "C" fn __create<T: Plugin>(
-  host: *const HostApi,
+  host: *const c_void,
 ) -> *mut c_void {
   if host.is_null() {
     return std::ptr::null_mut();
   }
 
-  crate::host::install(host);
+  crate::host::install(host.cast::<HostService>());
 
   Box::into_raw(Box::new(T::init())).cast()
 }

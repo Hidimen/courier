@@ -44,6 +44,11 @@ impl Depot {
     self.plugin_manager.load_all().expect("Unable to load plugins");
   }
 
+  /// Returns the interface registry shared with every loaded plugin.
+  pub fn services(&self) -> Arc<extension::ServiceRegistry> {
+    self.plugin_manager.services()
+  }
+
   pub fn run_stream<Pvd: StreamProvider>(
     &mut self, addr: SocketAddr,
   ) -> io::Result<()> {
