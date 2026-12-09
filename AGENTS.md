@@ -2,7 +2,26 @@
 
 ## Project Overview
 
-**Courier** is a Rust async network server framework (v0.1.0, Apache-2.0). It provides composable transport, protocol, logging, and service middleware abstractions on top of Tokio.
+**Courier** is a Rust async network server framework (v0.1.0, Apache-2.0). It provides composable transport, protocol, logging, and extension system on top of Tokio.
+
+# Project Structure
+- builtins: Store all builtin modules
+- courier_core: Core crates for project
+   - abi: ABI framework for extension system
+   - constants: Constants injected in compile time
+   - depot: Related to server functions
+   - event: Event system
+   - extension: Extension system, including builtin module and plugin module
+   - host_abi: Host ABI exposure
+   - logger: Logging capabilities
+   - network: Related to transport, including TCP and UDP
+   - protocol: Protocol model and traits
+   - sync: For sync primitives
+- docs: Specs and rules
+- macros: proc_macro libraries, re-export by other crates
+- plugin_api: API crate for exposing host abilities to plugins
+- waybill: CLI for project
+- xtask: Build tool for project
 
 ## Build & Test
 
@@ -100,14 +119,3 @@ impl Type for A {
 - Rust edition 2024, minimum rustc 1.91.
 - Workspace resolver v3.
 - Tabs: 2 spaces, no hard tabs, max 80 columns.
-
-<!-- CODEGRAPH_START -->
-## CodeGraph
-
-In repositories indexed by CodeGraph (a `.codegraph/` directory exists at the repo root), reach for it BEFORE grep/find or reading files when you need to understand or locate code:
-
-- **MCP tool** (when available): `codegraph_explore` answers most code questions in one call — the relevant symbols' verbatim source plus the call paths between them, including dynamic-dispatch hops grep can't follow. Name a file or symbol in the query to read its current line-numbered source. If it's listed but deferred, load it by name via tool search.
-- **Shell** (always works): `codegraph explore "<symbol names or question>"` prints the same output.
-
-If there is no `.codegraph/` directory, skip CodeGraph entirely — indexing is the user's decision.
-<!-- CODEGRAPH_END -->
