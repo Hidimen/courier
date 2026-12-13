@@ -7,14 +7,17 @@ use std::{
 };
 
 use extension::plugin::PluginManager;
-use logger::error;
+use logger::{error, info};
 use network::transport::{StreamTransport, Transport};
 use protocol::Protocol;
 use sync::{activity_tracker::ActivityTracker, handle::ShutdownHandle};
 use tokio::{task::JoinSet, time::sleep};
 
+use metrics::Monitor;
+
 use crate::{
-  DatagramProvider, Metrics, StreamProvider,
+  BuildInfo, DatagramProvider, StreamProvider,
+  config::Config,
   driver::{drive_datagram, drive_stream},
 };
 
@@ -22,22 +25,48 @@ pub struct Depot {
   handles: JoinSet<()>,
   plugin_manager: PluginManager,
   shutdown_handle: ShutdownHandle,
-  metrics: Metrics,
+  build_info: BuildInfo,
+  monitor: Option<Arc<Monitor>>,
 }
 
 impl Depot {
   /// Creates an instance with no pods and a root shutdown token that
-  /// carries `shutdown_timeout` as its grace period.
-  pub fn new(root: PathBuf, shutdown_timeout: usize) -> Self {
-    let shutdown_handle = ShutdownHandle::new(shutdown_timeout);
+  /// carries `config.shutdown_timeout` as its grace period.
+  ///
+  /// The metrics monitor is started when `config.metrics` is enabled; it runs
+  /// for the whole lifetime of the instance and is joined when the instance is
+  /// dropped.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error when the metrics monitor cannot be started.
+  pub fn new(
+    root: PathBuf, config: &Config,
+  ) -> Result<Self, metrics::BuildError> {
+    let shutdown_handle = ShutdownHandle::new(config.shutdown_timeout);
     let plugin_dir = root.join("plugins");
+    let monitor = Monitor::from_config(&config.metrics).map_or_else(|| {
+      info!("Monitor is disabled");
+      None
+    },|r| match r {
+      Ok(m) => {
+        info!("Monitor is enabled");
+        info!("Metrics sample at every {} ms", m.interval().as_millis());
+        Some(Arc::new(m))
+      },
+      Err(e) => {
+        error!("Disabled Monitor feature due to failure of initializing monitor: {}", e);
+        None
+      }
+    });
 
-    Self {
+    Ok(Self {
       handles: JoinSet::new(),
       plugin_manager: PluginManager::new(plugin_dir),
       shutdown_handle,
-      metrics: Metrics { transport: "<Unknown>", protocol: "<Unknown>" },
-    }
+      build_info: BuildInfo { transport: "<Unknown>", protocol: "<Unknown>" },
+      monitor,
+    })
   }
 
   pub fn load_plugins(&mut self) {
@@ -52,8 +81,8 @@ impl Depot {
   pub fn run_stream<Pvd: StreamProvider>(
     &mut self, addr: SocketAddr,
   ) -> io::Result<()> {
-    self.metrics.transport = Pvd::Transport::NAME;
-    self.metrics.protocol = <Pvd::Protocol as Protocol>::NAME;
+    self.build_info.transport = Pvd::Transport::NAME;
+    self.build_info.protocol = <Pvd::Protocol as Protocol>::NAME;
 
     let transport = <Pvd::Transport as Transport>::bind(addr)?;
     let shutdown_handle_child = self.child_handle();
@@ -115,8 +144,8 @@ impl Depot {
   pub fn run_datagram<Pvd: DatagramProvider>(
     &mut self, addr: SocketAddr,
   ) -> io::Result<()> {
-    self.metrics.transport = Pvd::Transport::NAME;
-    self.metrics.protocol = <Pvd::Protocol as Protocol>::NAME;
+    self.build_info.transport = Pvd::Transport::NAME;
+    self.build_info.protocol = <Pvd::Protocol as Protocol>::NAME;
 
     let transport = <Pvd::Transport as Transport>::bind(addr)?;
     let shutdown_handle_child = self.child_handle();
@@ -142,6 +171,10 @@ impl Depot {
       }
     }
 
+    if let Some(monitor) = &self.monitor {
+      monitor.shutdown();
+    }
+
     self.plugin_manager.unload_all();
   }
 
@@ -161,7 +194,42 @@ impl Depot {
     self.shutdown_handle.child()
   }
 
-  pub fn metrics(&self) -> &Metrics {
-    &self.metrics
+  /// Returns the build information collected from the provider.
+  ///
+  /// # Examples
+  ///
+  /// ```no_run
+  /// use depot::{Config, Depot};
+  ///
+  /// let depot = Depot::new("./".into(), &Config::default()).expect("depot");
+  /// assert_eq!(depot.build_info().transport, "<Unknown>");
+  /// ```
+  pub fn build_info(&self) -> &BuildInfo {
+    &self.build_info
+  }
+
+  /// Returns the metrics monitor, if it is enabled.
+  ///
+  /// # Examples
+  ///
+  /// ```no_run
+  /// use depot::{Config, Depot};
+  ///
+  /// let depot = Depot::new("./".into(), &Config::default()).expect("depot");
+  ///
+  /// if let Some(monitor) = depot.monitor() {
+  ///   println!("sampling every {:?}", monitor.interval());
+  /// }
+  /// ```
+  pub fn monitor(&self) -> Option<Arc<Monitor>> {
+    self.monitor.clone()
+  }
+}
+
+impl Drop for Depot {
+  fn drop(&mut self) {
+    if let Some(monitor) = &self.monitor {
+      monitor.shutdown();
+    }
   }
 }

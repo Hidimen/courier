@@ -94,17 +94,17 @@
 //! Once every connection task has finished, the host flushes the event bus and the logger before
 //! the process exits.
 
+mod build_info;
 pub mod config;
 pub mod depot;
 pub(crate) mod driver;
-mod metrics;
 pub mod provider;
 mod signal;
 #[doc(hidden)]
 pub mod timer;
 
+pub use build_info::BuildInfo;
 pub use config::Config;
 pub use depot::Depot;
-pub use metrics::Metrics;
 pub use provider::{DatagramProvider, StreamProvider};
 pub use signal::wait_for_termination;

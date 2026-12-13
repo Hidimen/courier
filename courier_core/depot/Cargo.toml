@@ -16,6 +16,7 @@ network = { path = "../network" }
 protocol = { path = "../protocol" }
 logger = { path = "../logger" }
 event = { path = "../event" }
+metrics = { path = "../metrics" }
 sync = { path = "../sync" }
 extension = { path = "../extension" }
 
