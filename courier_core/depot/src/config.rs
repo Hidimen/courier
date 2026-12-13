@@ -25,6 +25,9 @@ pub struct Config {
   /// Event settings.
   #[marquage(default)]
   pub event: event::Config,
+  /// Metrics settings.
+  #[marquage(default)]
+  pub metrics: metrics::Config,
 }
 
 #[derive(Debug, Parse, Generate, Default)]
@@ -45,6 +48,7 @@ impl Default for Config {
       shutdown_timeout: 10000,
       logger: logger::Config::default(),
       event: Default::default(),
+      metrics: metrics::Config::default(),
     }
   }
 }

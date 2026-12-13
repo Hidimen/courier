@@ -212,14 +212,15 @@ An extensible, light-weight network server software.
     }
   });
 
-  let metrics = depot.metrics();
+  let build_info = depot.build_info();
   info!(
     namespace = "depot",
     "Server runs on {} protocol provided by {} builtin module, based on {} transport",
-    metrics.protocol,
+    build_info.protocol,
     module.name(),
-    metrics.transport
+    build_info.transport
   );
+
   info!(
     namespace = "depot",
     "Listening on {} address(es): {}",
@@ -262,7 +263,7 @@ An extensible, light-weight network server software.
 /// # Errors
 ///
 /// Returns an error if a configured address cannot be parsed or if a
-/// capability cannot bind it.
+/// capability cannot bind it, or if the metrics monitor cannot start.
 fn build_depot(
   module: &Module<Depot>, config: &Config,
 ) -> anyhow::Result<Depot> {
@@ -270,8 +271,7 @@ fn build_depot(
     anyhow::bail!("No addresses specified");
   }
 
-  let mut depot =
-    Depot::new(PathBuf::from(&config.root), config.shutdown_timeout);
+  let mut depot = Depot::new(PathBuf::from(&config.root), config)?;
   module.install_services(&depot.services());
 
   match config.kind {
