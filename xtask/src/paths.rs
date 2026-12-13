@@ -26,6 +26,11 @@ pub fn builtins_path(root: &Path) -> PathBuf {
   root.join("builtins")
 }
 
+/// Returns the path of the workspace manifest at the project root.
+pub fn workspace_manifest_path(root: &Path) -> PathBuf {
+  root.join("Cargo.toml")
+}
+
 /// Returns the path of the `waybill` crate manifest.
 pub fn waybill_manifest_path(root: &Path) -> PathBuf {
   root.join("waybill").join("Cargo.toml")

@@ -23,7 +23,7 @@ pub struct StartArgs {
   #[arg(long)]
   kind: Option<Kind>,
   /// Working directory on which programme runs.
-  #[arg(long)]
+  #[arg(long, short = 'r')]
   root: Option<String>,
   /// Lowest level of logger.
   /// Prints logs whose level is above `log_level`.

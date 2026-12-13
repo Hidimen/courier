@@ -1,5 +1,5 @@
 [package]
-name = "echo_api"
+name = "echo_abi"
 description = "Echo builtin interface"
 version.workspace = true
 edition.workspace = true
