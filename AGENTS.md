@@ -28,7 +28,7 @@
 ```bash
 cargo build                    # build everything
 cargo build -p <crate>         # build a specific crate
-cargo test                     # run all tests (currently only logger has tests)
+cargo test                     # run all tests
 cargo test -p logger           # run logger tests
 cargo test --doc               # run doc tests
 cargo fmt --all -- --check     # check formatting
@@ -116,6 +116,6 @@ impl Type for A {
 
 ## Misc
 
-- Rust edition 2024, minimum rustc 1.91.
+- Rust edition 2024, minimum rustc 1.100.
 - Workspace resolver v3.
 - Tabs: 2 spaces, no hard tabs, max 80 columns.

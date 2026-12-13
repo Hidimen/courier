@@ -2,7 +2,7 @@
 //! The API a plugin uses to talk to the Courier host.
 //!
 //! A plugin is a type implementing [`Plugin`], annotated with the
-//! [`plugin`](crate::plugin) attribute. Everything crossing the ABI is
+//! [`plugin`] attribute. Everything crossing the ABI is
 //! generated; the author writes ordinary Rust:
 //!
 //! ```ignore
@@ -29,7 +29,7 @@
 //! ```
 //!
 //! The host handle, interface refs and VTable types are implementation
-//! details: plugins use [`event`], the logging macros and the Rust API crates
+//! details: plugins use [`mod@event`], the logging macros and the Rust API crates
 //! of the interfaces they consume.
 //!
 //! ABI types are deliberately not reachable from the crate root:
