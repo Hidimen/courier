@@ -1,6 +1,6 @@
 //! Logging macros.
 //!
-//! Every public macro is a thin wrapper around [`__log!`], which parses the
+//! Every public macro is a thin wrapper around `__log!`, which parses the
 //! optional `target` / `namespace` keys and forwards the record to the
 //! globally installed logger. When no logger has been installed the macros do
 //! nothing, so logging before installation never panics.

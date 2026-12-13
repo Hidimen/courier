@@ -9,7 +9,7 @@ use marquage::{Generate, Parse};
 ///
 /// let config = Config::default();
 /// assert!(config.enabled);
-/// assert_eq!(config.interval().as_millis(), 1000);
+/// assert_eq!(config.interval, 1000);
 /// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Parse, Generate)]
 pub struct Config {

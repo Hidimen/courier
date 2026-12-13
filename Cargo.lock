@@ -449,21 +449,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
-name = "echo_abi"
-version = "0.1.0-alpha.2"
-dependencies = [
- "abi",
-]
-
-[[package]]
-name = "echo_plugin"
-version = "0.1.0-alpha.2"
-dependencies = [
- "echo_abi",
- "plugin_api",
-]
-
-[[package]]
 name = "encoding_rs"
 version = "0.8.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"

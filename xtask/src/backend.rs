@@ -38,8 +38,8 @@ pub fn generate_selection(
   let all = register::list_all_modules(root)?;
   let modules =
     if with_all { all.clone() } else { register::select_modules(&all, names)? };
-  register::sync_workspace_members(root, &all)?;
   register::clean_files(root)?;
+  register::sync_workspace_members(root, &all)?;
   register::generate_files(root, &modules)
 }
 
@@ -174,7 +174,8 @@ pub async fn run_project(
 
 /// Cleans the generated artifacts, the build cache and `output/`.
 ///
-/// Resets the generated artifacts, removes `output/` and `build_cache/`, and
+/// Resets the generated artifacts — the `waybill` manifest, its module table
+/// and the workspace member block — removes `output/` and `build_cache/`, and
 /// removes `target/` unless `skip_target` is set. The project is re-validated
 /// first so cleaning refuses to touch a foreign directory.
 ///

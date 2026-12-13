@@ -1,10 +1,10 @@
 //! Provider definitions and the capabilities bound to a
-//! [`Depot`](crate::Depot).
+//! [`Depot`].
 //!
 //! A builtin module declares the transport and protocol it serves by
 //! implementing [`StreamProvider`] or [`DatagramProvider`]. The capability
 //! abstraction itself lives in `extension`; this module is the bridge that
-//! fixes its runtime type to [`Depot`](crate::Depot).
+//! fixes its runtime type to [`Depot`].
 
 use std::{io, net::SocketAddr};
 

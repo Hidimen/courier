@@ -159,9 +159,9 @@ impl Depot {
 
   /// Waits for the root token to be cancelled and then joins every pod.
   ///
-  /// Cancelling the root token — through [`shutdown`](Self::shutdown) or
-  /// through a handle obtained from [`shutdown_handle`](Self::shutdown_handle)
-  /// — stops every pod at once. Each pod is joined afterwards, so this
+  /// Cancelling the root token — through the handle obtained from
+  /// [`shutdown_handle`](Self::shutdown_handle) — stops every pod at once.
+  /// Each pod is joined afterwards, so this
   /// resolves only once every pod task has ended and the host may flush
   /// the event bus and the logger without losing records.
   pub async fn wait(&mut self) {

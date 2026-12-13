@@ -26,10 +26,7 @@ use crate::{Config, Sampler, Snapshot, error::BuildError};
 /// use metrics::Monitor;
 /// use std::time::Duration;
 ///
-/// let monitor = Monitor::builder()
-///   .interval(Duration::from_secs(1))
-///   .build()
-///   .expect("monitor");
+/// let monitor = Monitor::new(Duration::from_secs(1)).expect("monitor");
 ///
 /// assert_eq!(monitor.interval(), Duration::from_secs(1));
 /// ```
@@ -109,20 +106,25 @@ impl Monitor {
 
   /// Creates a monitor from `config`.
   ///
-  /// Returns `Ok(None)` when the configuration disables the monitor.
+  /// Returns `None` when the configuration disables the monitor.
   ///
   /// # Errors
   ///
-  /// Returns [`BuildError`] when the monitor is enabled but cannot be
-  /// started.
+  /// The inner [`Result`] is a [`BuildError`] when the monitor is enabled but
+  /// cannot be started.
   ///
   /// # Examples
   ///
   /// ```no_run
   /// use metrics::{Config, Monitor};
   ///
-  /// let monitor = Monitor::from_config(&Config::default()).expect("monitor");
-  /// assert!(monitor.is_some());
+  /// let monitor = Monitor::from_config(&Config::default())
+  ///   .expect("enabled")
+  ///   .expect("monitor");
+  /// drop(monitor);
+  ///
+  /// let disabled = Config { enabled: false, ..Config::default() };
+  /// assert!(Monitor::from_config(&disabled).is_none());
   /// ```
   pub fn from_config(config: &Config) -> Option<Result<Self, BuildError>> {
     if !config.enabled {
@@ -161,8 +163,9 @@ impl Monitor {
   ///
   /// ```no_run
   /// use metrics::Monitor;
+  /// use std::time::Duration;
   ///
-  /// let monitor = Monitor::builder().build().expect("monitor");
+  /// let monitor = Monitor::new(Duration::from_secs(1)).expect("monitor");
   /// let snapshot = monitor.latest();
   ///
   /// println!("cpu: {}%", snapshot.system.cpu_usage);
@@ -181,8 +184,9 @@ impl Monitor {
   ///
   /// ```no_run
   /// use metrics::Monitor;
+  /// use std::time::Duration;
   ///
-  /// let monitor = Monitor::builder().build().expect("monitor");
+  /// let monitor = Monitor::new(Duration::from_secs(1)).expect("monitor");
   /// let receiver = monitor.watch();
   ///
   /// drop(receiver);
@@ -200,8 +204,9 @@ impl Monitor {
   ///
   /// ```no_run
   /// use metrics::Monitor;
+  /// use std::time::Duration;
   ///
-  /// let monitor = Monitor::builder().build().expect("monitor");
+  /// let monitor = Monitor::new(Duration::from_secs(1)).expect("monitor");
   /// monitor.pause();
   ///
   /// assert!(monitor.is_paused());
@@ -220,8 +225,9 @@ impl Monitor {
   ///
   /// ```no_run
   /// use metrics::Monitor;
+  /// use std::time::Duration;
   ///
-  /// let monitor = Monitor::builder().build().expect("monitor");
+  /// let monitor = Monitor::new(Duration::from_secs(1)).expect("monitor");
   /// monitor.pause();
   /// monitor.resume();
   ///
@@ -238,8 +244,9 @@ impl Monitor {
   ///
   /// ```no_run
   /// use metrics::Monitor;
+  /// use std::time::Duration;
   ///
-  /// let monitor = Monitor::builder().build().expect("monitor");
+  /// let monitor = Monitor::new(Duration::from_secs(1)).expect("monitor");
   /// assert!(!monitor.is_paused());
   /// ```
   pub fn is_paused(&self) -> bool {
@@ -254,8 +261,9 @@ impl Monitor {
   ///
   /// ```no_run
   /// use metrics::Monitor;
+  /// use std::time::Duration;
   ///
-  /// let monitor = Monitor::builder().build().expect("monitor");
+  /// let monitor = Monitor::new(Duration::from_secs(1)).expect("monitor");
   /// monitor.shutdown();
   /// ```
   pub fn shutdown(&self) {

@@ -5,6 +5,8 @@
 //! then rewrites the artifacts that wire the selected modules into the
 //! workspace:
 //!
+//! - `Cargo.toml` — the `# AUTOGEN MEMBERS: START #` member block, listing the
+//!   optional `abi` / `plugin_api` subcrates of every discovered module;
 //! - `waybill/Cargo.toml` — the `# AUTOGEN DEP: START #` dependency section,
 //!   registering each selected module as a path dependency;
 //! - `waybill/src/builtin/modules.rs` — the generated module table holding
@@ -224,8 +226,9 @@ pub fn generate_files(
 
 /// Resets all generated artifacts to their empty, module-free state.
 ///
-/// Rewrites the `# AUTOGEN DEP ... #` markers with an empty block and writes
-/// an empty module table.
+/// Rewrites the `# AUTOGEN DEP ... #` markers with an empty block, writes an
+/// empty module table, and empties the `# AUTOGEN MEMBERS ... #` block of the
+/// workspace manifest.
 ///
 /// # Errors
 ///
@@ -236,7 +239,9 @@ pub fn clean_files(root: &Path) -> anyhow::Result<()> {
   let waybill_manifest = fs::read_to_string(&paths.waybill_manifest)?;
   let waybill_manifest = replace_with_marker("DEP", &waybill_manifest, "");
 
-  write_generated(&paths, render_modules(&[]), waybill_manifest)
+  write_generated(&paths, render_modules(&[]), waybill_manifest)?;
+
+  sync_workspace_members(root, &[])
 }
 
 /// Writes the generated manifest and module table.
@@ -678,6 +683,42 @@ members = [
     let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(manifest.contains("\"builtins/echo/abi\""));
     assert!(manifest.contains("# AUTOGEN MEMBERS: END #"));
+
+    fs::remove_dir_all(&root).unwrap();
+  }
+
+  #[test]
+  fn clean_files_resets_every_generated_block() {
+    let root = temp_dir("clean-everything");
+    fs::write(
+      root.join("Cargo.toml"),
+      replace_with_marker(
+        "MEMBERS",
+        WORKSPACE_MANIFEST,
+        "\"builtins/echo/abi\"",
+      ),
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("waybill")).unwrap();
+    fs::write(
+      root.join("waybill").join("Cargo.toml"),
+      replace_with_marker(
+        "DEP",
+        MANIFEST,
+        "echo = { path = \"../builtins/echo\" }",
+      ),
+    )
+    .unwrap();
+
+    clean_files(&root).unwrap();
+
+    let workspace = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    assert!(!workspace.contains("builtins/echo/abi"));
+    assert!(workspace.contains("# AUTOGEN MEMBERS: END #"));
+
+    let waybill =
+      fs::read_to_string(root.join("waybill").join("Cargo.toml")).unwrap();
+    assert!(!waybill.contains("echo = { path"));
 
     fs::remove_dir_all(&root).unwrap();
   }

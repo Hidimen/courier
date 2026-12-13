@@ -13,10 +13,10 @@
 //!                        ▼
 //!                  Sampler::sample() ──> Snapshot (immutable)
 //!                        │
-//!                        ▼
-//!            watch::Sender<Option<Arc<Snapshot>>>
-//!               │                        │
-//!        latest() / watch()       sample_once()
+//!               ┌────────┴─────────┐
+//!               ▼                  ▼
+//!      ArcSwap<Snapshot>   watch::Sender<Option<Arc<Snapshot>>>
+//!           latest()               watch()
 //! ```
 //!
 //! # Sampling model
@@ -34,10 +34,7 @@
 //! use metrics::Monitor;
 //! use std::time::Duration;
 //!
-//! let monitor = Monitor::builder()
-//!   .interval(Duration::from_secs(1))
-//!   .build()
-//!   .expect("monitor");
+//! let monitor = Monitor::new(Duration::from_secs(1)).expect("monitor");
 //!
 //! let snapshot = monitor.latest();
 //! println!("cpu: {}%", snapshot.system.cpu_usage);
