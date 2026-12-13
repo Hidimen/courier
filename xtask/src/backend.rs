@@ -13,7 +13,7 @@ use anyhow::Context;
 use loglet::info;
 
 use crate::paths::{cache_path, output_path, project_root, target_path};
-use crate::{BuiltinModule, register};
+use crate::register;
 
 /// The cargo package that owns the `courier` executable.
 const COURIER_PACKAGE: &str = "waybill";
@@ -21,9 +21,12 @@ const COURIER_PACKAGE: &str = "waybill";
 /// Regenerates the builtin artifacts with the given module selection.
 ///
 /// `with_all` takes every discovered module; otherwise `names` picks the
-/// modules to register, and an empty `names` registers none. The artifacts are
-/// reset first, so a selection can never leave a stale registry behind —
-/// [`register::generate_files`] alone skips empty selections.
+/// modules to register, and an empty `names` registers none. The workspace
+/// member block is refreshed from every discovered module first, so optional
+/// `abi` / `plugin_api` subcrates are picked up without requiring each builtin
+/// to ship them. The artifacts are reset before generation, so a selection can
+/// never leave a stale registry behind — [`register::generate_files`] alone
+/// skips empty selections.
 ///
 /// # Errors
 ///
@@ -32,7 +35,10 @@ const COURIER_PACKAGE: &str = "waybill";
 pub fn generate_selection(
   root: &Path, with_all: bool, names: &[String],
 ) -> anyhow::Result<()> {
-  let modules = selected_modules(root, with_all, names)?;
+  let all = register::list_all_modules(root)?;
+  let modules =
+    if with_all { all.clone() } else { register::select_modules(&all, names)? };
+  register::sync_workspace_members(root, &all)?;
   register::clean_files(root)?;
   register::generate_files(root, &modules)
 }
@@ -207,19 +213,4 @@ pub async fn locate_project() -> anyhow::Result<PathBuf> {
   let root = project_root()?;
 
   Ok(root)
-}
-
-/// Discovers every module when `with_all` is set, otherwise filters the
-/// discovery down to `names` (empty `names` selects none).
-///
-/// # Errors
-///
-/// Returns an error if the `builtins` directory cannot be read or a requested
-/// module name is unknown.
-pub fn selected_modules(
-  root: &Path, with_all: bool, names: &[String],
-) -> anyhow::Result<Vec<BuiltinModule>> {
-  let all = register::list_all_modules(root)?;
-
-  if with_all { Ok(all) } else { register::select_modules(&all, names) }
 }

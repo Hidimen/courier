@@ -5,7 +5,7 @@
 
 use std::{fmt, sync::OnceLock};
 
-use echo_api::{Echo, EchoClient};
+use echo_abi::{Echo, EchoClient};
 use plugin_api::__private::resolve;
 
 /// Reports why the Echo interface could not be used.

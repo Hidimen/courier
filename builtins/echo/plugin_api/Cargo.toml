@@ -11,5 +11,5 @@ authors.workspace = true
 doc = false
 
 [dependencies]
-echo_api = { path = "../api" }
+echo_abi = { path = "../abi" }
 plugin_api = { path = "../../../plugin_api" }

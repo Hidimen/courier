@@ -136,7 +136,7 @@ pub struct Echo;
 /// The host-facing implementation of the `courier.echo` interface.
 struct EchoService;
 
-impl echo_api::Echo for EchoService {
+impl echo_abi::Echo for EchoService {
   fn echo(&self, message: &str) -> String {
     let mut response = message.to_owned();
 
@@ -156,7 +156,7 @@ impl echo_api::Echo for EchoService {
 
 /// Registers the interfaces this builtin exposes to plugins.
 pub fn register_services(services: &extension::ServiceRegistry) {
-  let _ = services.register(Box::new(echo_api::EchoRegistration::new(
+  let _ = services.register(Box::new(echo_abi::EchoRegistration::new(
     EchoService,
   )));
 }
