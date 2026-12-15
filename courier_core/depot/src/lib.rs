@@ -50,6 +50,7 @@ mod build_info;
 pub mod config;
 pub mod depot;
 pub(crate) mod driver;
+pub(crate) mod metrics_service;
 pub mod provider;
 mod signal;
 #[doc(hidden)]

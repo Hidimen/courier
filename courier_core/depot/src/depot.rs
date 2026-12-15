@@ -7,6 +7,7 @@ use std::{
 };
 
 use extension::plugin::PluginManager;
+use host_abi::MetricsRegistration;
 use logger::{error, info};
 use network::transport::{StreamTransport, Transport};
 use protocol::Protocol;
@@ -19,6 +20,7 @@ use crate::{
   BuildInfo, DatagramProvider, StreamProvider,
   config::Config,
   driver::{drive_datagram, drive_stream},
+  metrics_service::MetricsService,
 };
 
 pub struct Depot {
@@ -60,9 +62,20 @@ impl Depot {
       }
     });
 
+    let plugin_manager = PluginManager::new(plugin_dir);
+
+    if let Err(failure) = plugin_manager.services().register(Box::new(
+      MetricsRegistration::new(MetricsService::new(monitor.clone())),
+    )) {
+      error!(
+        namespace = "plugin",
+        "Unable to register the metrics interface: {}", failure
+      );
+    }
+
     Ok(Self {
       handles: JoinSet::new(),
-      plugin_manager: PluginManager::new(plugin_dir),
+      plugin_manager,
       shutdown_handle,
       build_info: BuildInfo { transport: "<Unknown>", protocol: "<Unknown>" },
       monitor,

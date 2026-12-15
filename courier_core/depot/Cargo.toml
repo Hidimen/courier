@@ -19,6 +19,7 @@ event = { path = "../event" }
 metrics = { path = "../metrics" }
 sync = { path = "../sync" }
 extension = { path = "../extension" }
+host_abi = { path = "../host_abi" }
 
 [dev-dependencies]
 tokio-test = "0.4.5"

@@ -37,6 +37,78 @@ pub enum Level {
   Fatal = 5,
 }
 
+/// One point-in-time metrics sample, flattened for the ABI.
+///
+/// The value is returned by copy: it is made of fixed-width fields only, so no
+/// allocator is involved and neither side needs to free anything.
+///
+/// # Examples
+///
+/// ```rust
+/// use host_abi::MetricsSnapshot;
+///
+/// let empty = MetricsSnapshot::default();
+/// assert_eq!(empty.total_memory, 0);
+/// ```
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MetricsSnapshot {
+  /// Sampling time, in milliseconds since the Unix epoch.
+  pub sampled_at_ms: u64,
+  /// Interval the sample covers, in milliseconds.
+  pub interval_ms: u64,
+  /// Total physical memory, in bytes.
+  pub total_memory: u64,
+  /// Used physical memory, in bytes.
+  pub used_memory: u64,
+  /// Free physical memory, in bytes.
+  pub free_memory: u64,
+  /// Total swap, in bytes.
+  pub total_swap: u64,
+  /// Used swap, in bytes.
+  pub used_swap: u64,
+  /// System-wide CPU usage, in percent.
+  pub system_cpu_usage: f32,
+  /// CPU usage of the process, in percent.
+  pub process_cpu_usage: f32,
+  /// Resident memory of the process, in bytes.
+  pub process_memory_used: u64,
+  /// Running time of the process, in seconds.
+  pub process_running_time: u64,
+  /// Bytes written by the process since it started.
+  pub disk_total_written_bytes: u64,
+  /// Bytes read by the process since it started.
+  pub disk_total_read_bytes: u64,
+  /// Bytes written since the last refresh.
+  pub disk_written_bytes: u64,
+  /// Bytes read since the last refresh.
+  pub disk_read_bytes: u64,
+}
+
+// The sample crosses the boundary by value, so both sides must agree on the
+// exact size and on where each field sits.
+const _: () = {
+  assert!(core::mem::size_of::<MetricsSnapshot>() == 112);
+  assert!(core::mem::offset_of!(MetricsSnapshot, sampled_at_ms) == 0);
+  assert!(core::mem::offset_of!(MetricsSnapshot, system_cpu_usage) == 56);
+  assert!(core::mem::offset_of!(MetricsSnapshot, process_memory_used) == 64);
+  assert!(core::mem::offset_of!(MetricsSnapshot, disk_read_bytes) == 104);
+};
+
+// SAFETY: `MetricsSnapshot` is `#[repr(C)]` and made of fixed-width fields;
+// `Raw` is the value itself and both conversions are lossless.
+unsafe impl Abi for MetricsSnapshot {
+  type Raw = Self;
+
+  fn into_raw(self) -> Self::Raw {
+    self
+  }
+
+  unsafe fn from_raw(raw: Self::Raw) -> Self {
+    raw
+  }
+}
+
 impl Level {
   /// Converts a raw discriminant, rejecting values outside the contract.
   ///
@@ -179,4 +251,13 @@ pub trait Logging {
 pub trait Events {
   /// Publishes an event with a topic and a byte payload.
   fn emit(&self, topic: &str, payload: &[u8]) -> Status;
+}
+
+/// Reads the host metrics monitor.
+#[abi_expose(id = "courier:metrics")]
+pub trait Metrics {
+  /// Returns the most recent sample.
+  ///
+  /// `None` means the host has the monitor disabled.
+  fn snapshot(&self) -> Option<MetricsSnapshot>;
 }
