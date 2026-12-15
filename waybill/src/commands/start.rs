@@ -272,6 +272,7 @@ fn build_depot(
   }
 
   let mut depot = Depot::new(PathBuf::from(&config.root), config)?;
+  module.initialize(config.extension(module.name()));
   module.install_services(&depot.services());
 
   match config.kind {

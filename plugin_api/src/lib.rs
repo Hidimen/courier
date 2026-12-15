@@ -6,17 +6,19 @@
 //! generated; the author writes ordinary Rust:
 //!
 //! ```ignore
-//! use plugin_api::{Plugin, event, info};
+//! use plugin_api::{Plugin, event, info, marquage::data::Value};
 //!
 //! struct Watcher;
 //!
 //! #[plugin_api::plugin]
 //! impl Plugin for Watcher {
+//!   type Config = Value;
 //!   const NAME: &'static str = "watcher";
 //!   const DESCRIPTION: &'static str = "Watches the lifecycle";
 //!   const VERSION: &'static str = "0.1.0";
 //!
-//!   fn init() -> Self {
+//!   fn init(config: Value) -> Self {
+//!     let _ = config;
 //!     Self
 //!   }
 //!
@@ -61,6 +63,7 @@ compile_error!(
 pub use abi::{ServerStart, ServerStop};
 pub use event::{EmitError, emit};
 pub use host_abi::Level;
+pub use marquage;
 pub use metrics::*;
 pub use plugin::Plugin;
 pub use plugin_macro::plugin;

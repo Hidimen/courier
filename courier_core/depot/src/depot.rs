@@ -62,7 +62,8 @@ impl Depot {
       }
     });
 
-    let plugin_manager = PluginManager::new(plugin_dir);
+    let plugin_manager =
+      PluginManager::new(plugin_dir).with_extensions(config.extensions.clone());
 
     if let Err(failure) = plugin_manager.services().register(Box::new(
       MetricsRegistration::new(MetricsService::new(monitor.clone())),

@@ -2,7 +2,9 @@
 
 use std::ffi::c_void;
 
-use crate::{abi::Status, event::PluginEvents, string::StrRef};
+use crate::{
+  abi::Status, bytes::BytesRef, event::PluginEvents, string::StrRef,
+};
 
 /// An opaque plugin instance created by the host.
 ///
@@ -75,8 +77,14 @@ pub struct PluginVTable {
   /// [`signature_hash`](crate::signature_hash).
   pub signature: u64,
   pub info: Option<unsafe extern "C" fn() -> PluginInfo>,
-  pub create:
-    Option<unsafe extern "C" fn(host: *const c_void) -> PluginInstance>,
+  /// Creates the plugin instance with the encoded configuration object
+  /// matching the plugin's name.
+  pub create: Option<
+    unsafe extern "C" fn(
+      host: *const c_void,
+      config: BytesRef,
+    ) -> PluginInstance,
+  >,
   pub destroy: Option<unsafe extern "C" fn(instance: PluginInstance)>,
   pub hooks: PluginHooks,
   pub events: PluginEvents,
@@ -127,7 +135,7 @@ pub const fn plugin_signature() -> u64 {
     "abi_version: u32",
     "signature: u64",
     "info: fn() -> PluginInfo",
-    "create: fn(*const c_void) -> PluginInstance",
+    "create: fn(*const c_void, BytesRef) -> PluginInstance",
     "destroy: fn(PluginInstance)",
     "hooks: PluginHooks",
     "events: PluginEvents",

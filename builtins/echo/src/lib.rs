@@ -6,7 +6,7 @@ use std::{
 use depot::{DatagramProvider, Depot, provider::StreamProvider};
 use extension::builtin::{Module, Registry};
 use network::transport::{tcp::TcpTransport, udp::UdpTransport};
-use protocol::{Payload, Protocol, stream, datagram};
+use protocol::{Payload, Protocol, datagram, stream};
 use thiserror::Error;
 
 /// Suffix appended to every echo response.
@@ -19,6 +19,19 @@ fn suffix() -> &'static Mutex<String> {
 fn append_suffix(response: &mut Vec<u8>) {
   if let Ok(suffix) = suffix().lock() {
     response.extend_from_slice(suffix.as_bytes());
+  }
+}
+
+fn initialize(config: &marquage::data::Value) {
+  let configured = config
+    .as_object_ref()
+    .and_then(|object| object.get("suffix"))
+    .and_then(|value| value.as_string_ref())
+    .cloned()
+    .unwrap_or_default();
+
+  if let Ok(mut suffix) = suffix().lock() {
+    *suffix = configured;
   }
 }
 
@@ -45,7 +58,8 @@ impl Protocol for EchoStreamProtocol {
 
 impl stream::StreamProtocol for EchoStreamProtocol {
   fn step(
-    &mut self, ctx: &mut stream::Context<'_>, input: stream::Input<Self::Command>,
+    &mut self, ctx: &mut stream::Context<'_>,
+    input: stream::Input<Self::Command>,
   ) -> Result<(), Self::Error> {
     match input {
       stream::Input::Opened => Ok(()),
@@ -81,7 +95,8 @@ impl Protocol for EchoDatagramProtocol {
 
 impl datagram::DatagramProtocol for EchoDatagramProtocol {
   fn step(
-    &mut self, ctx: &mut datagram::Context<'_>, input: datagram::Input<Self::Command>,
+    &mut self, ctx: &mut datagram::Context<'_>,
+    input: datagram::Input<Self::Command>,
   ) -> Result<(), Self::Error> {
     match input {
       datagram::Input::Opened => Ok(()),
@@ -113,9 +128,7 @@ impl StreamProvider for EchoProvider {
   type Protocol = EchoStreamProtocol;
 
   fn protocol() -> Self::Protocol {
-    Self::Protocol {
-      buf: Vec::new()
-    }
+    Self::Protocol { buf: Vec::new() }
   }
 }
 
@@ -124,9 +137,7 @@ impl DatagramProvider for EchoProvider {
   type Protocol = EchoDatagramProtocol;
 
   fn protocol() -> Self::Protocol {
-    Self::Protocol {
-      buf: Vec::new()
-    }
+    Self::Protocol { buf: Vec::new() }
   }
 }
 
@@ -156,9 +167,9 @@ impl echo_abi::Echo for EchoService {
 
 /// Registers the interfaces this builtin exposes to plugins.
 pub fn register_services(services: &extension::ServiceRegistry) {
-  match services.register(Box::new(echo_abi::EchoRegistration::new(
-    EchoService,
-  ))) {
+  match services
+    .register(Box::new(echo_abi::EchoRegistration::new(EchoService)))
+  {
     Ok(()) => {},
     Err(failure) => {
       logger::error!(
@@ -176,6 +187,7 @@ pub fn builtin_module_entry(registry: &mut Registry<Depot>) {
       env!("CARGO_PKG_VERSION"),
       env!("CARGO_PKG_DESCRIPTION"),
     )
+    .init(initialize)
     .service(register_services)
     .stream_provider(depot::provider::stream::<EchoProvider>())
     .datagram_provider(depot::provider::datagram::<EchoProvider>()),

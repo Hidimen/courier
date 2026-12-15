@@ -5,8 +5,9 @@ use std::{
   panic::{AssertUnwindSafe, catch_unwind},
 };
 
-use abi::{PluginInfo, Status, StrRef};
+use abi::{BytesRef, PluginInfo, Status, StrRef};
 use host_abi::{HostService, Level};
+use marquage::Parseable;
 
 /// A plugin implemented as a type.
 ///
@@ -18,16 +19,24 @@ use host_abi::{HostService, Level};
 /// # Examples
 ///
 /// ```rust
-/// use plugin_api::Plugin;
+/// use plugin_api::{Plugin, marquage::Parse};
+///
+/// #[derive(Parse)]
+/// struct EchoConfig {
+///   #[marquage(default)]
+///   suffix: String,
+/// }
 ///
 /// struct Echo;
 ///
 /// impl Plugin for Echo {
+///   type Config = EchoConfig;
 ///   const NAME: &'static str = "echo";
 ///   const DESCRIPTION: &'static str = "Echoes messages back";
 ///   const VERSION: &'static str = "0.1.0";
 ///
-///   fn init() -> Self {
+///   fn init(config: EchoConfig) -> Self {
+///     let _ = config.suffix;
 ///     Self
 ///   }
 /// }
@@ -35,6 +44,35 @@ use host_abi::{HostService, Level};
 /// assert_eq!(Echo::NAME, "echo");
 /// ```
 pub trait Plugin: Send + 'static {
+  /// The configuration type parsed from the object whose key matches
+  /// [`NAME`](Self::NAME).
+  ///
+  /// Use [`marquage::data::Value`] or [`marquage::Map`] to accept the raw object,
+  /// or a `#[derive(marquage::Parse)]` struct to receive a typed
+  /// configuration. The host supplies an empty object when the main
+  /// configuration has no entry with this plugin's name.
+  ///
+  /// # Examples
+  ///
+  /// ```rust
+  /// use plugin_api::{Plugin, marquage::data::Value};
+  ///
+  /// struct Echo;
+  ///
+  /// impl Plugin for Echo {
+  ///   type Config = Value;
+  ///   const NAME: &'static str = "echo";
+  ///   const DESCRIPTION: &'static str = "Echoes messages back";
+  ///   const VERSION: &'static str = "0.1.0";
+  ///
+  ///   fn init(config: Value) -> Self {
+  ///     let _ = config;
+  ///     Self
+  ///   }
+  /// }
+  /// ```
+  type Config: Parseable;
+
   /// Name the host reports for this plugin.
   const NAME: &'static str;
 
@@ -46,9 +84,12 @@ pub trait Plugin: Send + 'static {
 
   /// Builds the instance the host keeps until unload.
   ///
-  /// Runs inside the generated `create` entry point after the host installed
-  /// itself, so calling [`crate::event::on`] here is allowed.
-  fn init() -> Self;
+  /// `config` is parsed from the object whose key matches [`NAME`](Self::NAME)
+  /// in the main configuration, or from an empty object when there is none.
+  /// Parsing failure logs an error through the host and aborts plugin
+  /// creation. Runs inside the generated `create` entry point after the host
+  /// installed itself, so calling [`crate::event::on`] here is allowed.
+  fn init(config: Self::Config) -> Self;
 
   /// Called by the host right after the plugin is registered.
   fn on_load(&mut self) {}
@@ -81,7 +122,7 @@ pub unsafe extern "C" fn __info<T: Plugin>() -> PluginInfo {
 /// time instead (see the `catch_unwind` assertion below).
 #[doc(hidden)]
 pub unsafe extern "C" fn __create<T: Plugin>(
-  host: *const c_void,
+  host: *const c_void, config: BytesRef,
 ) -> *mut c_void {
   if host.is_null() {
     return std::ptr::null_mut();
@@ -93,7 +134,21 @@ pub unsafe extern "C" fn __create<T: Plugin>(
     return std::ptr::null_mut();
   }
 
-  Box::into_raw(Box::new(T::init())).cast()
+  // SAFETY: the host keeps the encoded configuration alive for this call.
+  let config = match marquage::from_slice::<T::Config>(unsafe {
+    config.as_slice()
+  }) {
+    Ok(config) => config,
+    Err(error) => {
+      crate::host::log(
+        Level::Error,
+        &format!("plugin `{}` configuration failed to parse: {error}", T::NAME),
+      );
+      return std::ptr::null_mut();
+    },
+  };
+
+  Box::into_raw(Box::new(T::init(config))).cast()
 }
 
 /// Releases the instance behind `instance`.

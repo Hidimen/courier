@@ -20,3 +20,4 @@ network = { path = "../../courier_core/network" }
 logger = { path = "../../courier_core/logger" }
 protocol = { path = "../../courier_core/protocol" }
 event = { path = "../../courier_core/event" }
+marquage.workspace = true
