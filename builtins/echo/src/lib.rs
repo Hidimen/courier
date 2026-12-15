@@ -174,7 +174,7 @@ pub fn register_services(services: &extension::ServiceRegistry) {
     Err(failure) => {
       logger::error!(
         namespace = "plugin",
-        "Unable to register the echo interface: {failure}"
+        "Unable to register the echo interface: {}", failure
       );
     },
   }
