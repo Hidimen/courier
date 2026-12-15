@@ -18,12 +18,12 @@
 #[macro_export]
 #[doc(hidden)]
 macro_rules! __log {
-  ($level:expr; target = $target:literal, namespace = $namespace:literal, $msg:literal)
+  ($level:expr; target = $target:literal, namespace = $namespace:expr, $msg:literal)
   => {{
     $crate::__log!(@build $level, $target, $namespace, $msg)
   }};
 
-  ($level:expr; target = $target:literal, namespace = $namespace:literal, $($fmt:tt)+)
+  ($level:expr; target = $target:literal, namespace = $namespace:expr, $($fmt:tt)+)
   => {{
     $crate::__log!(@build $level, $target, $namespace, format!($($fmt)+))
   }};
@@ -36,11 +36,11 @@ macro_rules! __log {
     $crate::__log!(@build $level, $target, env!("CARGO_PKG_NAME"), format!($($fmt)+))
   }};
 
-  ($level:expr; namespace = $namespace:literal, $msg:literal) => {{
+  ($level:expr; namespace = $namespace:expr, $msg:literal) => {{
     $crate::__log!(@build $level, $namespace, $msg)
   }};
 
-  ($level:expr; namespace = $namespace:literal, $($fmt:tt)+) => {{
+  ($level:expr; namespace = $namespace:expr, $($fmt:tt)+) => {{
     $crate::__log!(@build $level, $namespace, format!($($fmt)+))
   }};
 

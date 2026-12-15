@@ -133,7 +133,7 @@ impl DatagramProvider for EchoProvider {
 /// The TCP echo builtin module.
 pub struct Echo;
 
-/// The host-facing implementation of the `courier.echo` interface.
+/// The host-facing implementation of the `courier:echo` interface.
 struct EchoService;
 
 impl echo_abi::Echo for EchoService {
@@ -156,9 +156,17 @@ impl echo_abi::Echo for EchoService {
 
 /// Registers the interfaces this builtin exposes to plugins.
 pub fn register_services(services: &extension::ServiceRegistry) {
-  let _ = services.register(Box::new(echo_abi::EchoRegistration::new(
+  match services.register(Box::new(echo_abi::EchoRegistration::new(
     EchoService,
-  )));
+  ))) {
+    Ok(()) => {},
+    Err(failure) => {
+      logger::error!(
+        namespace = "plugin",
+        "Unable to register the echo interface: {failure}"
+      );
+    },
+  }
 }
 
 pub fn builtin_module_entry(registry: &mut Registry<Depot>) {

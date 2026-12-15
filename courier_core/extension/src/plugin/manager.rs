@@ -72,6 +72,18 @@ impl PluginManager {
       {
         match load_plugin_module(&path, &self.router, &self.services) {
           Ok(module) => {
+            if self.modules.iter().any(|loaded| loaded.name == module.name) {
+              error!(
+                namespace = "plugin",
+                "Skipped plugin `{}` from {}: a module with that name is \
+                 already loaded",
+                module.name,
+                path.display()
+              );
+
+              continue;
+            }
+
             info!(
               namespace = "plugin",
               "Loaded plugin {}, version {}", &module.name, &module.version
@@ -113,7 +125,7 @@ impl PluginManager {
     });
   }
 
-  /// Unloads every plugin module.
+  /// Unloads every plugin module and takes the router off the event bus.
   pub fn unload_all(&mut self) {
     for module in take(&mut self.modules) {
       info!(
@@ -121,6 +133,9 @@ impl PluginManager {
         "Unloaded plugin {}, version {}", module.name, module.version
       );
     }
+
+    self.router.uninstall();
+    self.installed = false;
   }
 }
 

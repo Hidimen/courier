@@ -5,7 +5,9 @@ use host_abi::HostService;
 use libloading::Library;
 use logger::error;
 
-use crate::plugin::{host::PluginHostState, router::EventRouter};
+use crate::plugin::{
+  host::PluginHostState, router::EventRouter, router::EventSlot,
+};
 
 /// A plugin module loaded from a shared library.
 ///
@@ -23,6 +25,7 @@ pub struct Module {
   pub(crate) _state: Box<PluginHostState>,
   pub(crate) _host: Box<HostService>,
   pub(crate) router: Arc<EventRouter>,
+  pub(crate) slot: Arc<EventSlot>,
   pub(crate) entry_id: u64,
   pub(crate) library: Option<Library>,
   pub(crate) _not_send: PhantomData<*mut ()>,
@@ -32,10 +35,11 @@ impl Module {
   /// Stops event delivery, runs the unload hook, releases the instance and
   /// unmaps the library.
   ///
-  /// The order is part of the contract: once `detach` returns no callback can
-  /// be running, so the plugin may stop its threads in `on_unload` and the
-  /// instance is safe to destroy afterwards. Calling this more than once is a
-  /// no-op.
+  /// The order is part of the contract: the entry is removed from the router
+  /// first, then the slot's instance is taken, which waits for any callback
+  /// that was already running. Once that returns the plugin may stop its
+  /// threads in `on_unload` and the instance is safe to destroy afterwards.
+  /// Calling this more than once is a no-op.
   ///
   /// # Errors
   ///
@@ -48,22 +52,37 @@ impl Module {
 
     self.router.detach(self.entry_id);
 
-    let instance = std::mem::replace(&mut self.instance, std::ptr::null_mut());
+    // Waits for an in-flight callback to leave the slot, then takes the
+    // instance back so it is released exactly once, here.
+    let Some(instance) = self.slot.take() else {
+      self.instance = std::ptr::null_mut();
+      self.library.take();
+
+      return Ok(());
+    };
+
+    self.instance = std::ptr::null_mut();
+
     let mut status = Status::Ok;
 
     if let Some(unload) = self.vtable.hooks.unload {
-      // SAFETY: the instance is live and the library stays mapped until the
-      // function returns.
-      let result = unsafe { unload(instance) };
+      // SAFETY: the instance is live, no callback can reach it any more and
+      // the library stays mapped until the function returns.
+      let result = crate::plugin::loader::guarded(
+        || unsafe { unload(instance) },
+        Status::Panicked,
+      );
 
       if result != Status::Ok {
         status = result;
       }
     }
 
-    // SAFETY: the instance comes from the plugin's `create` and is released
-    // exactly once, here.
-    unsafe { (self.vtable.destroy)(instance) };
+    if let Some(destroy) = self.vtable.destroy {
+      // SAFETY: the instance comes from the plugin's `create` and is released
+      // exactly once, here.
+      crate::plugin::loader::guarded(|| unsafe { destroy(instance) }, ());
+    }
 
     // The library is unmapped only after the hooks ran and the instance was
     // released.

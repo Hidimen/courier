@@ -32,6 +32,32 @@ macro_rules! define_events {
         >,
       )*
     }
+
+    impl PluginEvents {
+      /// Returns `true` when the plugin handles no event at all.
+      ///
+      /// A plugin that handles nothing still exports the table; the host uses
+      /// this to skip registering it with the router.
+      ///
+      /// # Examples
+      ///
+      /// ```rust
+      /// use abi::{PluginEvents, for_each_event};
+      ///
+      /// macro_rules! empty_table {
+      ///   ($($name:ident { $($field:ident : $ty:ty),* $(,)? } => $slot:ident),* $(,)?) => {
+      ///     PluginEvents { $($slot: None,)* }
+      ///   };
+      /// }
+      ///
+      /// let empty = for_each_event!(empty_table);
+      ///
+      /// assert!(empty.is_empty());
+      /// ```
+      pub const fn is_empty(&self) -> bool {
+        true $(&& self.$slot.is_none())*
+      }
+    }
   };
 }
 

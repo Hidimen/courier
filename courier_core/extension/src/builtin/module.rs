@@ -116,6 +116,7 @@ mod tests {
 
     module.install_services(&registry);
 
-    assert!(registry.get(host_abi::LOGGING_ID).is_some());
+    // SAFETY: the test registry keeps the interface alive until it is dropped.
+    assert!(unsafe { registry.get(host_abi::LOGGING_ID) }.is_some());
   }
 }

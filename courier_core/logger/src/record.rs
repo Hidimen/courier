@@ -35,7 +35,7 @@ use crate::Level;
 pub struct Record {
   pub level: Level,
   pub target: Option<&'static str>,
-  pub namespace: &'static str,
+  pub namespace: Cow<'static, str>,
   pub content: Cow<'static, str>,
 }
 
@@ -51,10 +51,15 @@ impl Record {
   /// assert_eq!(&*record.content, "x = 42");
   /// ```
   pub fn new(
-    level: Level, namespace: &'static str,
+    level: Level, namespace: impl Into<Cow<'static, str>>,
     content: impl Into<Cow<'static, str>>,
   ) -> Self {
-    Self { level, target: None, namespace, content: content.into() }
+    Self {
+      level,
+      target: None,
+      namespace: namespace.into(),
+      content: content.into(),
+    }
   }
 
   /// Creates a new record routed only to the flow named `target`.
@@ -69,10 +74,15 @@ impl Record {
   /// assert_eq!(record.target, Some("console"));
   /// ```
   pub fn with_target(
-    level: Level, namespace: &'static str, target: &'static str,
-    content: impl Into<Cow<'static, str>>,
+    level: Level, namespace: impl Into<Cow<'static, str>>,
+    target: &'static str, content: impl Into<Cow<'static, str>>,
   ) -> Self {
-    Self { level, target: Some(target), namespace, content: content.into() }
+    Self {
+      level,
+      target: Some(target),
+      namespace: namespace.into(),
+      content: content.into(),
+    }
   }
 }
 

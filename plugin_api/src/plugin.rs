@@ -71,6 +71,14 @@ pub unsafe extern "C" fn __info<T: Plugin>() -> PluginInfo {
 }
 
 /// Creates the plugin instance and installs the host for this library.
+///
+/// Returns a null pointer when the library was loaded twice or when the host
+/// reports a different layout: the handle is a library-wide singleton, so the
+/// second instance would silently use the first host's state.
+///
+/// The panic guard the trampolines rely on needs unwinding: a plugin built
+/// with `panic = "abort"` cannot be contained, so it is rejected at compile
+/// time instead (see the `catch_unwind` assertion below).
 #[doc(hidden)]
 pub unsafe extern "C" fn __create<T: Plugin>(
   host: *const c_void,
@@ -79,7 +87,11 @@ pub unsafe extern "C" fn __create<T: Plugin>(
     return std::ptr::null_mut();
   }
 
-  crate::host::install(host.cast::<HostService>());
+  // SAFETY: forwarded from `__create`, which the host calls with a live
+  // handle that outlives the plugin instance.
+  if !unsafe { crate::host::install(host.cast::<HostService>()) } {
+    return std::ptr::null_mut();
+  }
 
   Box::into_raw(Box::new(T::init())).cast()
 }

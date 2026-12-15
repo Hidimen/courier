@@ -3,7 +3,7 @@
 use abi::abi_expose;
 
 /// Echoes text back to the caller.
-#[abi_expose(id = "courier.echo")]
+#[abi_expose(id = "courier:echo")]
 pub trait Echo {
   /// Returns `message` with the currently configured suffix appended.
   fn echo(&self, message: &str) -> String;

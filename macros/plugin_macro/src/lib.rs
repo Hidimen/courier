@@ -52,9 +52,16 @@ pub fn plugin(_attribute: TokenStream, item: TokenStream) -> TokenStream {
     static __COURIER_PLUGIN_VTABLE: ::plugin_api::__private::PluginVTable =
       ::plugin_api::__private::PluginVTable {
         abi_version: ::plugin_api::__private::ABI_VERSION,
-        info: ::plugin_api::__private::__info::<#self_ty>,
-        create: ::plugin_api::__private::__create::<#self_ty>,
-        destroy: ::plugin_api::__private::__destroy::<#self_ty>,
+        signature: ::plugin_api::__private::plugin_signature(),
+        info: ::core::option::Option::Some(
+          ::plugin_api::__private::__info::<#self_ty>,
+        ),
+        create: ::core::option::Option::Some(
+          ::plugin_api::__private::__create::<#self_ty>,
+        ),
+        destroy: ::core::option::Option::Some(
+          ::plugin_api::__private::__destroy::<#self_ty>,
+        ),
         hooks: ::plugin_api::__private::PluginHooks {
           load: ::core::option::Option::Some(
             ::plugin_api::__private::__on_load::<#self_ty>,

@@ -25,12 +25,18 @@ macro_rules! impl_abi_copy {
 }
 
 impl_abi_copy!(());
-impl_abi_copy!(
-  bool, u8, u16, u32, u64, i8, i16, i32, i64, f32, f64, usize, isize,
-);
+// `usize` and `isize` are deliberately absent: their width depends on the
+// target, so a 32-bit and a 64-bit module would silently truncate each other's
+// values. Use `u64` or `i64` in an interface instead.
+impl_abi_copy!(bool, u8, u16, u32, u64, i8, i16, i32, i64, f32, f64);
 
 // SAFETY: `StrRef` borrows the producer's bytes for the duration of the call;
 // `from_raw` only re-borrows them.
+//
+// **Note**: a producer that sends bytes which are not UTF-8 has broken the
+// contract, and reading them as `""` would hide that. `from_raw` panics
+// instead: a panic inside a trampoline becomes [`Status::Panicked`], and on the
+// consumer side it surfaces at the call that received the value.
 unsafe impl Abi for &str {
   type Raw = StrRef;
 
@@ -46,7 +52,12 @@ unsafe impl Abi for &str {
     // SAFETY: the caller guarantees the bytes are readable for the call.
     let bytes = unsafe { slice::from_raw_parts(raw.ptr, raw.len) };
 
-    str::from_utf8(bytes).unwrap_or("")
+    match str::from_utf8(bytes) {
+      Ok(text) => text,
+      Err(_) => {
+        panic!("producer sent a `&str` that is not valid UTF-8")
+      },
+    }
   }
 }
 
@@ -234,6 +245,12 @@ impl AbiBytes {
 
 // SAFETY: `String` allocates in the producing module and `release` frees with
 // that module's deallocator. `from_raw` copies instead of adopting the buffer.
+//
+// **Note**: copying is not an oversight. Adopting the buffer would mean freeing
+// it with the consumer's allocator, and a plugin is a separate dynamic library
+// that may link its own allocator. The returned `String` is therefore one copy
+// and the provider's buffer is released right after, which is the only shape
+// that stays sound without an allocator agreement the framework cannot verify.
 unsafe impl Abi for String {
   type Raw = AbiString;
 
@@ -242,7 +259,18 @@ unsafe impl Abi for String {
   }
 
   unsafe fn from_raw(raw: Self::Raw) -> Self {
-    raw.as_str().to_owned()
+    let Some(bytes) = raw.as_bytes() else {
+      return String::new();
+    };
+
+    // `into_raw` only ever wraps a real `String`, so the bytes are valid
+    // UTF-8. A producer that hand-built the buffer broke the contract, and
+    // reading it as empty would hide that. `AbiString::as_str` stays lenient
+    // because it is a plain accessor with no way to report the problem.
+    match str::from_utf8(bytes) {
+      Ok(text) => text.to_owned(),
+      Err(_) => panic!("producer sent a `String` that is not valid UTF-8"),
+    }
   }
 
   unsafe fn release(raw: Self::Raw, dealloc: Dealloc) {
@@ -288,6 +316,11 @@ impl<T: Copy> AbiOption<T> {
   }
 
   /// Returns `true` when a value is present.
+  ///
+  /// A tag other than `0` or `1` cannot be produced by
+  /// [`into_raw`](Abi::into_raw) and is read as `None` here; the [`Abi`] impl
+  /// panics on it instead of silently dropping a value the producer meant to
+  /// send.
   pub fn is_some(&self) -> bool {
     self.tag == 1
   }
@@ -309,11 +342,13 @@ where
   }
 
   unsafe fn from_raw(raw: Self::Raw) -> Self {
-    if raw.is_some() {
-      // SAFETY: `tag == 1` means the value was initialized by `into_raw`.
-      Some(unsafe { T::from_raw(raw.value.assume_init()) })
-    } else {
-      None
+    match raw.tag {
+      1 => {
+        // SAFETY: `tag == 1` means the value was initialized by `into_raw`.
+        Some(unsafe { T::from_raw(raw.value.assume_init()) })
+      },
+      0 => None,
+      _ => panic!("producer sent an `Option` with an unknown tag"),
     }
   }
 
@@ -334,13 +369,9 @@ unsafe impl Abi for Status {
   }
 
   unsafe fn from_raw(raw: Self::Raw) -> Self {
-    match raw {
-      0 => Self::Ok,
-      1 => Self::Failed,
-      2 => Self::Unsupported,
-      3 => Self::Panicked,
-      _ => Self::Failed,
-    }
+    // An unknown discriminant can only come from a peer that drifted, and
+    // `Failed` is the only safe reading of a call that did not report `Ok`.
+    Self::try_from_raw(raw).unwrap_or(Self::Failed)
   }
 }
 
@@ -435,6 +466,30 @@ mod tests {
       // SAFETY: the raw value comes from `into_raw`.
       assert_eq!(unsafe { <Status as Abi>::from_raw(raw) }, status);
     }
+  }
+
+  #[test]
+  fn a_non_utf8_str_panics_instead_of_reading_empty() {
+    let bytes = [0xffu8, 0xfe];
+    let raw = StrRef { ptr: bytes.as_ptr(), len: bytes.len() };
+
+    // SAFETY: the slice is live for the whole call.
+    let result =
+      std::panic::catch_unwind(|| unsafe { <&str as Abi>::from_raw(raw) });
+
+    assert!(result.is_err());
+  }
+
+  #[test]
+  fn an_unknown_option_tag_panics_instead_of_reading_none() {
+    let raw = AbiOption { tag: 7, value: core::mem::MaybeUninit::new(1u32) };
+
+    // SAFETY: the tag is the only field `from_raw` reads for this branch.
+    let result = std::panic::catch_unwind(|| unsafe {
+      <Option<u32> as Abi>::from_raw(raw)
+    });
+
+    assert!(result.is_err());
   }
 
   #[test]
