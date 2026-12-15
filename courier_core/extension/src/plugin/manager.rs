@@ -1,6 +1,7 @@
 use std::{fs::read_dir, mem::take, path::PathBuf, sync::Arc};
 
 use logger::{error, info};
+use marquage::Map;
 
 use crate::{
   plugin::{
@@ -16,6 +17,7 @@ pub struct PluginManager {
   modules: Vec<Module>,
   router: Arc<EventRouter>,
   services: Arc<ServiceRegistry>,
+  extensions: Map,
   installed: bool,
 }
 
@@ -27,8 +29,29 @@ impl PluginManager {
       modules: Vec::new(),
       router: Arc::new(EventRouter::new()),
       services: Arc::new(ServiceRegistry::new()),
+      extensions: Map::new(),
       installed: false,
     }
+  }
+
+  /// Sets the configuration objects keyed by extension name.
+  ///
+  /// Each plugin receives the object whose key matches its reported name when
+  /// it is created.
+  ///
+  /// # Examples
+  ///
+  /// ```rust
+  /// use extension::plugin::PluginManager;
+  /// use marquage::Map;
+  ///
+  /// let manager =
+  ///   PluginManager::new("plugins".into()).with_extensions(Map::new());
+  /// # let _ = manager;
+  /// ```
+  pub fn with_extensions(mut self, extensions: Map) -> Self {
+    self.extensions = extensions;
+    self
   }
 
   /// Returns the registry shared with every loaded plugin.
@@ -70,7 +93,12 @@ impl PluginManager {
         .map(|extension| extension.eq_ignore_ascii_case(dylib_extension()))
         .unwrap_or(false)
       {
-        match load_plugin_module(&path, &self.router, &self.services) {
+        match load_plugin_module(
+          &path,
+          &self.router,
+          &self.services,
+          &self.extensions,
+        ) {
           Ok(module) => {
             if self.modules.iter().any(|loaded| loaded.name == module.name) {
               error!(

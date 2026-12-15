@@ -21,6 +21,8 @@ pub enum LoadError {
      {expected:#018x}, plugin reports {found:#018x}"
   )]
   SignatureMismatch { expected: u64, found: u64 },
+  #[error("configuration for plugin `{name}` must be an object")]
+  InvalidConfiguration { name: String },
   #[error("plugin failed to create an instance")]
   CreateFailed,
   #[error("plugin hook failed: {0}")]

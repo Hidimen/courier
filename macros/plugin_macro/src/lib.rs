@@ -17,11 +17,13 @@ use syn::{ItemImpl, parse_macro_input};
 ///
 /// #[plugin_api::plugin]
 /// impl Plugin for Echo {
+///   type Config = plugin_api::marquage::data::Value;
 ///   const NAME: &'static str = "echo";
 ///   const DESCRIPTION: &'static str = "Echoes every message back";
 ///   const VERSION: &'static str = "0.1.0";
 ///
-///   fn init() -> Self {
+///   fn init(config: plugin_api::marquage::data::Value) -> Self {
+///     let _ = config;
 ///     Self
 ///   }
 ///

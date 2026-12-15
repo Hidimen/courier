@@ -5,8 +5,15 @@ use std::{
   sync::Arc,
 };
 
-use abi::{ABI_VERSION, ENTRY_SYMBOL, PluginEntry, PluginVTable, Status};
+use abi::{
+  ABI_VERSION, BytesRef, ENTRY_SYMBOL, PluginEntry, PluginVTable, Status,
+};
 use libloading::Library;
+use marquage::{
+  Map,
+  data::Value,
+  generate::{Generator, generators::CompactGenerator},
+};
 
 use crate::{
   plugin::{
@@ -33,10 +40,13 @@ pub(crate) fn guarded<T>(call: impl FnOnce() -> T, on_panic: T) -> T {
 ///
 /// The library is validated before anything is called: the entry point must
 /// exist, the vtable must match the ABI version and the declaration signature,
-/// and the mandatory callbacks must be present. A plugin that fails its load
-/// hook is destroyed before the error is returned, so no instance is leaked.
+/// and the mandatory callbacks must be present. The plugin receives the object
+/// in `extensions` whose key matches its reported name, or an empty object
+/// when there is none. A plugin that fails its load hook is destroyed before
+/// the error is returned, so no instance is leaked.
 pub fn load_plugin_module(
   path: &Path, router: &Arc<EventRouter>, services: &Arc<ServiceRegistry>,
+  extensions: &Map,
 ) -> Result<Module, LoadError> {
   let library = unsafe { Library::new(path) }?;
 
@@ -91,11 +101,18 @@ pub fn load_plugin_module(
 
   let state = PluginHostState::new(&name, Arc::clone(services));
   let host = Box::new(state.host_service());
+  let encoded = encode_config(&name, extensions)?;
 
   // SAFETY: `create` takes the host handle, which outlives the instance
-  // because the module owns both boxes.
+  // because the module owns both boxes, and a borrowed view over `encoded`
+  // that stays alive for the duration of the call.
   let instance = guarded(
-    || unsafe { create((&*host as *const host_abi::HostService).cast()) },
+    || unsafe {
+      create(
+        (&*host as *const host_abi::HostService).cast(),
+        BytesRef::from_slice(encoded.as_bytes()),
+      )
+    },
     std::ptr::null_mut(),
   );
 
@@ -132,4 +149,80 @@ pub fn load_plugin_module(
     library: Some(library),
     _not_send: PhantomData,
   })
+}
+
+fn encode_config(name: &str, extensions: &Map) -> Result<String, LoadError> {
+  let config = match extensions.get(name) {
+    Some(Value::Object(config)) => config.clone(),
+    Some(_) => {
+      return Err(LoadError::InvalidConfiguration { name: name.to_string() });
+    },
+    None => Map::new(),
+  };
+
+  Ok(CompactGenerator::create().generate(config))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn configuration_objects_are_encoded_for_plugins() {
+    let extensions = Map::from_iter([(
+      "echo".to_string(),
+      Value::Object(Map::from_iter([
+        (
+          "suffix".to_string(),
+          Value::QuotedString(
+            "quote \" slash \\ newline \n tab \t".to_string(),
+          ),
+        ),
+        ("weird key".to_string(), Value::Boolean(true)),
+        ("count".to_string(), Value::UnsignedIntegerNumber(3)),
+      ])),
+    )]);
+
+    let encoded =
+      encode_config("echo", &extensions).expect("configuration is an object");
+    let decoded: Value = marquage::from_str(&encoded)
+      .expect("the encoded configuration parses back");
+
+    assert_eq!(
+      decoded,
+      Value::Object(Map::from_iter([
+        (
+          "suffix".to_string(),
+          Value::QuotedString(
+            "quote \" slash \\ newline \n tab \t".to_string()
+          ),
+        ),
+        ("weird key".to_string(), Value::Boolean(true)),
+        ("count".to_string(), Value::UnsignedIntegerNumber(3)),
+      ]))
+    );
+  }
+
+  #[test]
+  fn missing_configuration_encodes_as_an_empty_object() {
+    let encoded =
+      encode_config("missing", &Map::new()).expect("no configuration is fine");
+    let decoded: Map =
+      marquage::from_str(&encoded).expect("empty text is an empty object");
+
+    assert!(decoded.is_empty());
+  }
+
+  #[test]
+  fn non_object_configuration_is_rejected() {
+    let extensions = Map::from_iter([(
+      "echo".to_string(),
+      Value::RawString("loud".to_string()),
+    )]);
+
+    assert!(matches!(
+      encode_config("echo", &extensions),
+      Err(LoadError::InvalidConfiguration { name }) if name == "echo"
+    ));
+  }
 }
