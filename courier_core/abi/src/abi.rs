@@ -3,14 +3,6 @@
 use std::fmt;
 
 /// Version of the extension ABI.
-///
-/// The host accepts a plugin only when it reports exactly this value. The
-/// constant is kept fixed during development and is not incremented for every
-/// layout change; every extension is rebuilt together instead.
-///
-/// **Note**: a frozen version cannot detect layout drift, so every interface
-/// and the plugin vtable carry a separately computed signature. See
-/// [`signature_hash`].
 pub const ABI_VERSION: u32 = 1;
 
 /// Computes the signature of an interface or of a plugin table.
