@@ -266,7 +266,7 @@ mod tests {
     Record {
       level: Level::Info,
       target,
-      namespace: "test",
+      namespace: Cow::Borrowed("test"),
       content: Cow::Borrowed(msg),
     }
   }

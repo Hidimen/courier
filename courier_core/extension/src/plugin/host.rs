@@ -4,6 +4,7 @@ use std::{ffi::c_void, sync::Arc};
 
 use abi::{
   ABI_VERSION, InterfaceId, InterfaceRef, ServiceRegistration, Status,
+  check_header,
 };
 use event::{Dispatcher, Dynamic};
 use host_abi::{
@@ -17,7 +18,7 @@ const PREFIX: &str = "plugin";
 
 /// Log records a plugin sends to the host.
 pub(crate) struct PluginLogger {
-  namespace: &'static str,
+  namespace: String,
 }
 
 impl Logging for PluginLogger {
@@ -28,7 +29,7 @@ impl Logging for PluginLogger {
 
     logger.log(Record::new(
       LogLevel::from(level as u32),
-      self.namespace,
+      self.namespace.clone(),
       msg.to_owned(),
     ));
   }
@@ -55,26 +56,54 @@ impl Events for EventBridge {
   }
 }
 
+/// Reads one of the per-plugin interfaces out of the state that owns it.
+type Resolver = unsafe fn(&PluginHostState) -> InterfaceRef;
+
+/// One interface this state provides: its id, its declaration signature and
+/// how to read it out of the state.
+struct Provided {
+  id: InterfaceId,
+  signature: u64,
+  read: Resolver,
+}
+
 /// Host state a plugin's callbacks need, kept opaque to the plugin.
 pub(crate) struct PluginHostState {
   services: Arc<ServiceRegistry>,
   logging: LoggingRegistration<PluginLogger>,
   events: EventsRegistration<EventBridge>,
+  /// The per-plugin interfaces, keyed by id.
+  ///
+  /// Adding a host interface is one entry here instead of one branch in the
+  /// resolver, which used to repeat the same check for every interface.
+  table: [Provided; 2],
 }
 
 impl PluginHostState {
   /// Builds the host state handed to a single plugin.
   ///
-  /// The namespace is leaked on purpose: log records are rendered
-  /// asynchronously and may outlive the module that produced them.
+  /// The namespace is owned by the state instead of being leaked: a record
+  /// keeps its own copy of the namespace it was built with, so a log record
+  /// outliving this state is safe.
   pub(crate) fn new(name: &str, services: Arc<ServiceRegistry>) -> Box<Self> {
-    let namespace: &'static str =
-      Box::leak(format!("{PREFIX}/{name}").into_boxed_str());
+    let namespace = format!("{PREFIX}/{name}");
 
     Box::new(Self {
       services,
       logging: LoggingRegistration::new(PluginLogger { namespace }),
       events: EventsRegistration::new(EventBridge { source: name.to_owned() }),
+      table: [
+        Provided {
+          id: host_abi::LOGGING_ID,
+          signature: host_abi::LOGGING_SIGNATURE,
+          read: read_logging as Resolver,
+        },
+        Provided {
+          id: host_abi::EVENTS_ID,
+          signature: host_abi::EVENTS_SIGNATURE,
+          read: read_events as Resolver,
+        },
+      ],
     })
   }
 
@@ -82,6 +111,7 @@ impl PluginHostState {
   pub(crate) fn host_service(&self) -> HostService {
     HostService {
       abi_version: ABI_VERSION,
+      signature: host_abi::host_signature(),
       ctx: (self as *const Self).cast_mut().cast(),
       resolve: Self::resolve,
     }
@@ -98,22 +128,26 @@ impl PluginHostState {
     // unchanged as the contract requires.
     let state = unsafe { &*ctx.cast::<Self>() };
 
-    let interface = if id == host_abi::LOGGING_ID {
-      state.logging.interface()
-    } else if id == host_abi::EVENTS_ID {
-      state.events.interface()
-    } else {
+    let Some(provided) = state.table.iter().find(|entry| entry.id == id) else {
       return state.services.resolve(id, out);
     };
 
-    if interface.header.is_null() {
+    // SAFETY: the table only names interfaces this state owns, and the state
+    // outlives every call the plugin makes.
+    let interface = unsafe { (provided.read)(state) };
+    let header = interface.header();
+
+    if header.is_null() {
       return Status::Failed;
     }
 
     // SAFETY: the registration keeps the header alive.
-    let header = unsafe { &*interface.header };
+    let header = unsafe { &*header };
 
-    if header.abi_version != ABI_VERSION || header.id != id {
+    // The registration was built by this binary, so a mismatch here means the
+    // crate was mixed with a differently built one; refuse instead of handing
+    // out a table the plugin would cast to its own layout.
+    if !check_header(header, provided.id, provided.signature) {
       return Status::Failed;
     }
 
@@ -122,6 +156,26 @@ impl PluginHostState {
 
     Status::Ok
   }
+}
+
+/// Reads the logging interface out of the state that owns it.
+///
+/// # Safety
+///
+/// `state` must be the one whose `table` names this resolver.
+unsafe fn read_logging(state: &PluginHostState) -> InterfaceRef {
+  // SAFETY: forwarded from the caller.
+  unsafe { state.logging.interface() }
+}
+
+/// Reads the event interface out of the state that owns it.
+///
+/// # Safety
+///
+/// `state` must be the one whose `table` names this resolver.
+unsafe fn read_events(state: &PluginHostState) -> InterfaceRef {
+  // SAFETY: forwarded from the caller.
+  unsafe { state.events.interface() }
 }
 
 #[cfg(test)]
@@ -142,8 +196,8 @@ mod tests {
 
     let interface = unsafe { out.assume_init() };
 
-    assert!(!interface.header.is_null());
-    assert_eq!(unsafe { (*interface.header).id }, host_abi::LOGGING_ID);
+    assert!(!interface.header().is_null());
+    assert_eq!(unsafe { (*interface.header()).id }, host_abi::LOGGING_ID);
   }
 
   #[test]

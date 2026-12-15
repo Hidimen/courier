@@ -55,11 +55,13 @@ impl Roundtrip for Service {
 
 fn client() -> (RoundtripRegistration<Service>, RoundtripClient) {
   let registration = RoundtripRegistration::new(Service);
-  let interface = registration.interface();
+
+  // SAFETY: the registration keeps the service and VTable alive.
+  let interface = unsafe { registration.interface() };
 
   // SAFETY: the registration keeps the service and VTable alive.
   let client =
-    unsafe { RoundtripClient::from_raw(interface.this, interface.header) };
+    unsafe { RoundtripClient::from_raw(interface.this(), interface.header()) };
 
   (registration, client)
 }
@@ -124,4 +126,44 @@ fn the_interface_id_is_the_one_from_the_attribute() {
     <RoundtripClient as InterfaceClient>::ID,
     abi::InterfaceId::from_name("test.roundtrip")
   );
+}
+
+#[test]
+fn the_signature_covers_the_declaration() {
+  let signature = <RoundtripClient as InterfaceClient>::SIGNATURE;
+
+  assert_eq!(signature, ROUNDTRIP_SIGNATURE);
+
+  // The signature is derived from the method list, so it is not a fixed
+  // constant that survives an edit.
+  assert_ne!(signature, 0);
+  assert_ne!(
+    signature,
+    abi::signature_hash(&[stringify!(Roundtrip), "fn add(&self)"])
+  );
+}
+
+#[test]
+fn a_drifted_header_is_rejected() {
+  let registration = RoundtripRegistration::new(Service);
+
+  // SAFETY: the registration keeps the service and VTable alive.
+  let interface = unsafe { registration.interface() };
+  // SAFETY: the header is live while the registration is alive.
+  let header = unsafe { &*interface.header() };
+
+  assert!(abi::check_header(
+    header,
+    <RoundtripClient as InterfaceClient>::ID,
+    <RoundtripClient as InterfaceClient>::SIGNATURE
+  ));
+
+  // A provider built from different source reports a different signature, and
+  // `resolve` treats that as a failure instead of casting the VTable.
+  assert!(!abi::check_header(header, header.id, header.signature ^ 1));
+  assert!(!abi::check_header(
+    header,
+    abi::InterfaceId::from_name("test.other"),
+    header.signature
+  ));
 }

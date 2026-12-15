@@ -48,6 +48,15 @@ mod host;
 mod logging;
 mod plugin;
 
+// The trampolines rely on `catch_unwind` to turn a plugin panic into
+// `Status::Panicked`. With `panic = "abort"` the process dies instead, so the
+// guard cannot be honoured and the build is rejected.
+#[cfg(not(panic = "unwind"))]
+compile_error!(
+  "this crate must be built with `panic = \"unwind\"`: the ABI panic guard \
+   requires unwinding"
+);
+
 pub use abi::{ServerStart, ServerStop};
 pub use event::{EmitError, emit};
 pub use host_abi::Level;
@@ -61,7 +70,7 @@ pub use plugin_macro::plugin;
 pub mod __private {
   pub use abi::{
     ABI_VERSION, InterfaceClient, PluginHooks, PluginInfo, PluginVTable,
-    Status, StrRef,
+    Status, StrRef, plugin_signature,
   };
   pub use host_abi::{EventsClient, LoggingClient};
 

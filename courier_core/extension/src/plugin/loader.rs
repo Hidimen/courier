@@ -1,4 +1,9 @@
-use std::{marker::PhantomData, path::Path, sync::Arc};
+use std::{
+  marker::PhantomData,
+  panic::{AssertUnwindSafe, catch_unwind},
+  path::Path,
+  sync::Arc,
+};
 
 use abi::{ABI_VERSION, ENTRY_SYMBOL, PluginEntry, PluginVTable, Status};
 use libloading::Library;
@@ -11,12 +16,25 @@ use crate::{
   service::ServiceRegistry,
 };
 
+/// Runs a call into plugin code with a panic guard.
+///
+/// A panic that unwinds out of an `extern "C"` function aborts the process, so
+/// every host-to-plugin call is wrapped: the panic is turned into a status the
+/// caller can report. The guard is also the reason a plugin built with
+/// `panic = "abort"` is unusable: nothing can be recovered there.
+pub(crate) fn guarded<T>(call: impl FnOnce() -> T, on_panic: T) -> T {
+  match catch_unwind(AssertUnwindSafe(call)) {
+    Ok(value) => value,
+    Err(_) => on_panic,
+  }
+}
+
 /// Loads one plugin library and hands it to the router.
 ///
 /// The library is validated before anything is called: the entry point must
-/// exist, the vtable must match the ABI version and the mandatory callbacks
-/// must be present. A plugin that fails its load hook is destroyed before the
-/// error is returned, so no instance is leaked.
+/// exist, the vtable must match the ABI version and the declaration signature,
+/// and the mandatory callbacks must be present. A plugin that fails its load
+/// hook is destroyed before the error is returned, so no instance is leaked.
 pub fn load_plugin_module(
   path: &Path, router: &Arc<EventRouter>, services: &Arc<ServiceRegistry>,
 ) -> Result<Module, LoadError> {
@@ -25,7 +43,9 @@ pub fn load_plugin_module(
   let entry = unsafe { library.get::<PluginEntry>(ENTRY_SYMBOL) }
     .map_err(|_| LoadError::NoEntry)?;
 
-  let vtable = unsafe { entry() };
+  // SAFETY: the symbol has the declared signature; the guard contains a panic
+  // in the plugin's own code instead of letting it unwind out of the host.
+  let vtable = guarded(|| unsafe { entry() }, std::ptr::null());
 
   if vtable.is_null() {
     return Err(LoadError::InvalidVtable);
@@ -42,14 +62,25 @@ pub fn load_plugin_module(
     });
   }
 
-  if vtable.info as usize == 0
-    || vtable.create as usize == 0
-    || vtable.destroy as usize == 0
-  {
-    return Err(LoadError::InvalidVtable);
+  let expected = abi::plugin_signature();
+
+  if vtable.signature != expected {
+    return Err(LoadError::SignatureMismatch {
+      expected,
+      found: vtable.signature,
+    });
   }
 
-  let info = unsafe { (vtable.info)() };
+  let (Some(info), Some(create), Some(destroy)) =
+    (vtable.info, vtable.create, vtable.destroy)
+  else {
+    return Err(LoadError::InvalidVtable);
+  };
+
+  // SAFETY: the table was validated above and the library is still mapped.
+  let info = guarded(|| unsafe { info() }, abi::PluginInfo::empty());
+
+  // SAFETY: `info` hands out static views owned by the plugin library.
   let name = unsafe { info.name.as_str() }.to_owned();
   let version = unsafe { info.version.as_str() }.to_owned();
   let description = unsafe { info.description.as_str() }.to_owned();
@@ -61,24 +92,31 @@ pub fn load_plugin_module(
   let state = PluginHostState::new(&name, Arc::clone(services));
   let host = Box::new(state.host_service());
 
-  let instance =
-    unsafe { (vtable.create)((&*host as *const host_abi::HostService).cast()) };
+  // SAFETY: `create` takes the host handle, which outlives the instance
+  // because the module owns both boxes.
+  let instance = guarded(
+    || unsafe { create((&*host as *const host_abi::HostService).cast()) },
+    std::ptr::null_mut(),
+  );
 
   if instance.is_null() {
     return Err(LoadError::CreateFailed);
   }
 
   if let Some(load) = vtable.hooks.load {
-    let status = unsafe { load(instance) };
+    // SAFETY: the instance came from `create` and the plugin is still mapped.
+    let status = guarded(|| unsafe { load(instance) }, Status::Panicked);
 
     if status != Status::Ok {
-      unsafe { (vtable.destroy)(instance) };
+      // SAFETY: the instance is released exactly once, here, because the
+      // module that would own it is never built.
+      guarded(|| unsafe { destroy(instance) }, ());
 
       return Err(LoadError::HookFailed(status));
     }
   }
 
-  let entry_id = router.attach(&name, instance, vtable.events);
+  let (entry_id, slot) = router.attach(&name, instance, vtable.events);
 
   Ok(Module {
     name,
@@ -89,6 +127,7 @@ pub fn load_plugin_module(
     _state: state,
     _host: host,
     router: Arc::clone(router),
+    slot,
     entry_id,
     library: Some(library),
     _not_send: PhantomData,

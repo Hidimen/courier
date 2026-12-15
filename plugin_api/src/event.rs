@@ -121,15 +121,25 @@ pub fn emit(topic: &str, payload: impl Into<Vec<u8>>) -> Result<(), EmitError> {
 }
 
 /// Runs every handler registered for the event's type.
+///
+/// The handlers are cloned out before any of them runs, so a handler may
+/// register or remove handlers without deadlocking on the registry lock.
 fn dispatch(event: &dyn Any) {
-  let Ok(handlers) = handlers().lock() else {
-    return;
+  let handlers = {
+    let Ok(handlers) = handlers().lock() else {
+      return;
+    };
+
+    handlers
+      .get(&event.type_id())
+      .map(|list| {
+        list.iter().map(|(_, handler)| Arc::clone(handler)).collect::<Vec<_>>()
+      })
+      .unwrap_or_default()
   };
 
-  if let Some(list) = handlers.get(&event.type_id()) {
-    for (_, handler) in list {
-      handler(event);
-    }
+  for handler in &handlers {
+    handler(event);
   }
 }
 
@@ -205,6 +215,33 @@ mod tests {
     off(id);
     dispatch(&ServerStart { time: 7 });
     assert_eq!(seen.load(Ordering::SeqCst), 1);
+  }
+
+  #[test]
+  fn a_handler_may_register_and_remove_handlers() {
+    // The registry lock is released before any handler runs, so a handler that
+    // touches the registry would deadlock otherwise.
+    let added = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&added);
+
+    let first = on(move |_: &ServerStart| {
+      let nested = Arc::clone(&counter);
+
+      // Registering from inside a handler must not deadlock and must not
+      // affect the snapshot this dispatch is already running.
+      let id = on(move |_: &ServerStart| {
+        nested.fetch_add(1, Ordering::SeqCst);
+      });
+
+      off(id);
+    });
+
+    dispatch(&ServerStart { time: 1 });
+
+    off(first);
+    dispatch(&ServerStart { time: 2 });
+
+    assert_eq!(added.load(Ordering::SeqCst), 0);
   }
 
   #[test]

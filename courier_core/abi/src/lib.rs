@@ -9,8 +9,7 @@ mod primitives;
 pub mod string;
 pub mod value;
 
-pub use abi::{ABI_VERSION, ENTRY_SYMBOL, Status};
-
+pub use abi::{ABI_VERSION, ENTRY_SYMBOL, Status, signature_hash};
 /// Generates the VTable, client and registration for an interface trait.
 ///
 /// The `id` argument is mandatory and must be unique in the process:

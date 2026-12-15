@@ -16,6 +16,11 @@ pub enum LoadError {
     "plugin ABI mismatch: host expects {expected}, plugin reports {found}"
   )]
   VersionMismatch { expected: u32, found: u32 },
+  #[error(
+    "plugin was built from a different declaration: host expects signature \
+     {expected:#018x}, plugin reports {found:#018x}"
+  )]
+  SignatureMismatch { expected: u64, found: u64 },
   #[error("plugin failed to create an instance")]
   CreateFailed,
   #[error("plugin hook failed: {0}")]

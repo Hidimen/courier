@@ -17,6 +17,13 @@ pub type Dealloc = unsafe extern "C" fn(ptr: *mut u8, len: usize, cap: usize);
 ///    allocate when it copies data, but it must not free the raw buffer.
 /// 3. `from_raw` only reads `raw`; `release` performs the deallocation.
 /// 4. `release` is called at most once and uses the provider's `Dealloc`.
+/// 5. A `Raw` that borrows (`StrRef`, `BytesRef`) is valid only for the
+///    duration of the call that produced it: the peer may not keep it, and
+///    `from_raw` may not extend the borrow beyond that call. The lifetime of
+///    an `Abi` implementation for a borrowed type is anonymous, so the
+///    compiler cannot enforce this; the receiver must copy what it keeps.
+/// 6. `Raw` uses no type whose width depends on the target architecture —
+///    `usize` and `isize` are deliberately not `Abi` implementations.
 ///
 /// # Examples
 ///
