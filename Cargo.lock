@@ -411,6 +411,7 @@ dependencies = [
  "bytes",
  "event",
  "extension",
+ "host_abi",
  "logger",
  "marquage",
  "metrics",

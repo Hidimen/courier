@@ -151,3 +151,10 @@ pub(crate) fn emit(topic: &str, payload: &[u8]) -> Status {
     None => Status::Unsupported,
   }
 }
+
+/// Resolves the metrics interface, bypassing the built-in caches.
+pub(crate) fn metrics() -> Option<&'static host_abi::MetricsClient> {
+  static METRICS: OnceLock<Option<host_abi::MetricsClient>> = OnceLock::new();
+
+  cached(&METRICS)
+}

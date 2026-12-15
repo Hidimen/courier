@@ -46,6 +46,7 @@ pub mod event;
 mod host;
 #[macro_use]
 mod logging;
+pub mod metrics;
 mod plugin;
 
 // The trampolines rely on `catch_unwind` to turn a plugin panic into
@@ -60,6 +61,7 @@ compile_error!(
 pub use abi::{ServerStart, ServerStop};
 pub use event::{EmitError, emit};
 pub use host_abi::Level;
+pub use metrics::*;
 pub use plugin::Plugin;
 pub use plugin_macro::plugin;
 
