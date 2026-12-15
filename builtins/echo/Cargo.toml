@@ -13,7 +13,6 @@ doc = false
 thiserror = "2.0.18"
 anyhow = "1.0.104"
 
-echo_abi = { path = "abi" }
 extension = { path = "../../courier_core/extension" }
 depot = { path = "../../courier_core/depot" }
 network = { path = "../../courier_core/network" }

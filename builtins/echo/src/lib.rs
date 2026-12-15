@@ -144,41 +144,6 @@ impl DatagramProvider for EchoProvider {
 /// The TCP echo builtin module.
 pub struct Echo;
 
-/// The host-facing implementation of the `courier:echo` interface.
-struct EchoService;
-
-impl echo_abi::Echo for EchoService {
-  fn echo(&self, message: &str) -> String {
-    let mut response = message.to_owned();
-
-    if let Ok(suffix) = suffix().lock() {
-      response.push_str(&suffix);
-    }
-
-    response
-  }
-
-  fn append(&self, extra: &str) {
-    if let Ok(mut suffix) = suffix().lock() {
-      suffix.push_str(extra);
-    }
-  }
-}
-
-/// Registers the interfaces this builtin exposes to plugins.
-pub fn register_services(services: &extension::ServiceRegistry) {
-  match services
-    .register(Box::new(echo_abi::EchoRegistration::new(EchoService)))
-  {
-    Ok(()) => {},
-    Err(failure) => {
-      logger::error!(
-        namespace = "plugin",
-        "Unable to register the echo interface: {}", failure
-      );
-    },
-  }
-}
 
 pub fn builtin_module_entry(registry: &mut Registry<Depot>) {
   registry.register(
@@ -188,7 +153,6 @@ pub fn builtin_module_entry(registry: &mut Registry<Depot>) {
       env!("CARGO_PKG_DESCRIPTION"),
     )
     .init(initialize)
-    .service(register_services)
     .stream_provider(depot::provider::stream::<EchoProvider>())
     .datagram_provider(depot::provider::datagram::<EchoProvider>()),
   );
