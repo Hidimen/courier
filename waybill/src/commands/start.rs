@@ -99,7 +99,9 @@ pub fn handle(args: StartArgs) -> anyhow::Result<()> {
     config.root = root;
   }
 
-  config.provider = args.provider;
+  if let Some(pvd) = args.provider {
+    config.provider = Some(pvd);
+  }
 
   run(config)
 }
