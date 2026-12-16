@@ -6,8 +6,8 @@ It can be used in various fields: web, gaming server and mailing.
 ### From source
 1. Make sure that [Rust](https://rust-lang.org) and relevant components are installed in your computer.
 ```bash
-cargo -V # at least 1.98
-rustc -V # at least 1.98
+cargo -V # at least 1.100
+rustc -V # at least 1.100
 ```
 2. Download source code from Github.
 ```bash

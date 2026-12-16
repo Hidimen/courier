@@ -1,0 +1,4 @@
+provider = "echo";
+kind = "stream";
+listen = "0.0.0.0:4020";
+root = ".";
