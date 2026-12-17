@@ -11,14 +11,14 @@ use std::{
   net::SocketAddr,
   pin::Pin,
   task::{Poll, Waker},
-  time::{Duration, Instant},
+  time::Instant,
 };
 
 use bytes::BytesMut;
 use logger::error;
 use network::transport::DatagramTransport;
 use protocol::{
-  Payload, TimerId,
+  CommandCell, Payload, Spawner, TimerId,
   datagram::{
     Context, DatagramProtocol, Input, Output,
     close::{self, CloseMode},
@@ -52,6 +52,19 @@ pub async fn drive_datagram<P: DatagramProtocol, T: DatagramTransport>(
   DatagramDriver::new(protocol, local, transport).run(&shutdown_handle).await;
 }
 
+/// A [`Spawner`] backed by Tokio.
+#[derive(Clone, Copy, Debug, Default)]
+struct TokioSpawner;
+
+impl Spawner for TokioSpawner {
+  fn spawn(
+    &self,
+    future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+  ) {
+    tokio::spawn(future);
+  }
+}
+
 /// Whether the driver should keep running or leave the loop.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Flow {
@@ -60,16 +73,19 @@ enum Flow {
 }
 
 /// The one thing that woke the driver for this iteration.
-enum Wake<E> {
+enum Wake<C, E> {
   Message {
     peer: SocketAddr,
     len: usize,
   },
   Failed(io::Error),
   Timer(TimerId),
-  /// The protocol finished its outstanding work; these are the datagrams (if
-  /// any) it produced while being polled.
-  Protocol(Result<(), E>),
+  Command(Option<C>),
+  /// The protocol is still working; any output it produced has been collected.
+  ProtocolPending,
+  /// The protocol has no outstanding work until new input arrives.
+  ProtocolReady,
+  ProtocolError(E),
   Shutdown,
 }
 
@@ -87,23 +103,43 @@ struct Proto<P: DatagramProtocol> {
   peer: SocketAddr,
   state: P,
   output: Output,
+  spawner: TokioSpawner,
 }
 
 impl<P: DatagramProtocol> Proto<P> {
   fn new(state: P, local: SocketAddr) -> Self {
-    Self { peer: local, state, output: Output::new() }
+    Self {
+      peer: local,
+      state,
+      output: Output::new(P::OUTPUT_SIZE),
+      spawner: TokioSpawner,
+    }
   }
 
-  fn step(&mut self, input: Input<P::Command>) -> Result<(), P::Error> {
-    let mut context = Context::new(self.peer, &mut self.output);
+  fn step(
+    &mut self, commands: &CommandCell<P::Command>, input: Input<P::Command>,
+  ) -> Result<(), P::Error> {
+    let mut context =
+      Context::new(self.peer, &mut self.output, commands, &self.spawner);
     self.state.step(&mut context, input)
   }
 
   /// Polls the protocol's own work. `Pending` means a waker has been
   /// registered, `Ready` means the protocol has nothing outstanding.
-  fn poll(&mut self, waker: &Waker) -> Poll<Result<(), P::Error>> {
-    let mut context = Context::new(self.peer, &mut self.output);
+  fn poll(
+    &mut self, commands: &CommandCell<P::Command>, waker: &Waker,
+  ) -> Poll<Result<(), P::Error>> {
+    let mut context =
+      Context::new(self.peer, &mut self.output, commands, &self.spawner);
     self.state.poll(&mut context, waker)
+  }
+
+  fn collect_output(
+    &mut self, pending: &mut Vec<(SocketAddr, Payload)>,
+  ) -> usize {
+    let (parts, len) = self.output.take_bytes();
+    pending.extend(parts);
+    len
   }
 }
 
@@ -115,8 +151,9 @@ struct DatagramDriver<P: DatagramProtocol, T: DatagramTransport> {
   buf: BytesMut,
   pending: Vec<(SocketAddr, Payload)>,
   timers: TimerSet,
-  sleep: Pin<Box<Sleep>>,
+  sleep: Option<Pin<Box<Sleep>>>,
   sleep_for: Option<(Instant, TimerId)>,
+  commands: CommandCell<P::Command>,
   /// The protocol asked to stop reading (flow control, ...).
   input_paused: bool,
   /// The socket reached a terminal state.
@@ -136,16 +173,14 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
       transport,
       proto: Proto::new(protocol, local),
       // Sized for the largest UDP payload, so a datagram is never truncated.
-      buf: BytesMut::zeroed(64 * 1024),
+      buf: BytesMut::zeroed(P::INPUT_SIZE.max(1)),
       pending: Vec::new(),
       timers: TimerSet::new(),
-      // One `Sleep` is reused for the whole socket. It is re-armed only when
-      // the earliest deadline changes, so a busy socket does not register a
-      // new timer on every loop iteration.
-      sleep: Box::pin(sleep_until(TokioInstant::from(
-        Instant::now() + Duration::from_secs(3600),
-      ))),
+      // A `Sleep` is created only when a timer is first armed, then reused
+      // and re-armed when the earliest deadline changes.
+      sleep: None,
       sleep_for: None,
+      commands: CommandCell::new(),
       input_paused: false,
       transport_done: false,
       closed_delivered: false,
@@ -177,13 +212,18 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
 
     let flow = match self.next_event(shutdown).await {
       Wake::Shutdown => Flow::Stop,
-      Wake::Protocol(Ok(())) => {
-        self.on_protocol_ready();
+      Wake::ProtocolPending => Flow::Continue,
+      Wake::ProtocolReady => {
+        self.protocol_ready = true;
         Flow::Continue
       },
-      Wake::Protocol(Err(e)) => {
+      Wake::ProtocolError(e) => {
         error!("An unrecoverable error occurred when polling: {}", e);
         Flow::Stop
+      },
+      Wake::Command(command) => match command {
+        Some(command) => self.feed(Input::Command(command)),
+        None => Flow::Continue,
       },
       Wake::Message { peer, len } => {
         // `buf` is reused across iterations, so the bytes are copied out. A
@@ -224,12 +264,18 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
 
   /// Races every event source. Each branch carries its own precondition, so
   /// a paused read cannot stall the protocol or the timers.
-  async fn next_event(&mut self, shutdown: &ShutdownHandle) -> Wake<P::Error> {
+  async fn next_event(
+    &mut self, shutdown: &ShutdownHandle,
+  ) -> Wake<P::Command, P::Error> {
     loop {
       let next = self.timers.next_due();
       if next != self.sleep_for {
         if let Some((at, _)) = next {
-          self.sleep.as_mut().reset(TokioInstant::from(at));
+          let deadline = TokioInstant::from(at);
+          match self.sleep.as_mut() {
+            Some(sleep) => sleep.as_mut().reset(deadline),
+            None => self.sleep = Some(Box::pin(sleep_until(deadline))),
+          }
         }
         self.sleep_for = next;
       }
@@ -240,7 +286,9 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
         transport,
         proto,
         buf,
+        pending,
         sleep,
+        commands,
         input_paused,
         transport_done,
         closed_delivered,
@@ -250,16 +298,42 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
 
       let can_read = !*input_paused && !*transport_done;
       let can_poll = !*closed_delivered && !*protocol_ready;
+      let can_command = commands.is_active();
 
       let wake = tokio::select! {
         result = transport.recv_from(buf), if can_read => match result {
           Ok((len, peer)) => Wake::Message { peer, len },
           Err(e) => Wake::Failed(e),
         },
-        result = std::future::poll_fn(|cx| proto.poll(cx.waker())), if can_poll => {
-          Wake::Protocol(result)
+        wake = std::future::poll_fn(|cx| {
+          let was_active = commands.is_active();
+          let poll = proto.poll(commands, cx.waker());
+          let produced = proto.collect_output(pending);
+          let commands_activated =
+            !was_active && commands.is_active();
+          match poll {
+            Poll::Pending
+              if produced > 0
+                || proto.output.has_effects()
+                || commands_activated =>
+            {
+              Poll::Ready(Wake::ProtocolPending)
+            },
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => Poll::Ready(Wake::ProtocolReady),
+            Poll::Ready(Err(e)) => Poll::Ready(Wake::ProtocolError(e)),
+          }
+        }), if can_poll => wake,
+        command = std::future::poll_fn(|cx| commands.poll_recv(cx)), if can_command => {
+          Wake::Command(command)
         },
-        _ = sleep.as_mut(), if due.is_some() && !*closed_delivered => {
+        _ = async {
+          sleep
+            .as_mut()
+            .expect("a due timer has an armed sleep")
+            .as_mut()
+            .await
+        }, if due.is_some() && !*closed_delivered => {
           Wake::Timer(due.expect("the timer branch requires a due timer"))
         },
         _ = shutdown.wait() => Wake::Shutdown,
@@ -329,9 +403,9 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
     // Any new input may give the protocol work to do, so re-arm its branch.
     self.protocol_ready = false;
 
-    match self.proto.step(input) {
+    match self.proto.step(&self.commands, input) {
       Ok(()) => {
-        self.collect_output();
+        self.proto.collect_output(&mut self.pending);
         Flow::Continue
       },
       Err(e) => {
@@ -339,19 +413,6 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
         Flow::Stop
       },
     }
-  }
-
-  fn collect_output(&mut self) -> usize {
-    let (parts, len) = self.proto.output.take_bytes();
-    self.pending.extend(parts);
-    len
-  }
-
-  /// Latches the protocol as quiescent unless it filled the whole write
-  /// budget, in which case it still has more to produce.
-  fn on_protocol_ready(&mut self) {
-    let produced = self.collect_output();
-    self.protocol_ready = produced < Output::DEFAULT_BUDGET;
   }
 
   fn mark_transport_done(&mut self) {

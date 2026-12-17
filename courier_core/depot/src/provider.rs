@@ -29,8 +29,10 @@ use crate::Depot;
 /// #   const NAME: &'static str = "demo";
 /// # }
 /// # impl StreamProtocol for Demo {
+/// #   const INPUT_SIZE: usize = 16 * 1024;
+/// #   const OUTPUT_SIZE: usize = 16 * 1024;
 /// #   fn step(
-/// #     &mut self, _: &mut protocol::stream::Context<'_>,
+/// #     &mut self, _: &mut protocol::stream::Context<'_, ()>,
 /// #     _: protocol::stream::Input<()>,
 /// #   ) -> Result<(), Self::Error> { Ok(()) }
 /// # }
@@ -69,8 +71,10 @@ pub trait StreamProvider: Sized {
 /// #   const NAME: &'static str = "demo";
 /// # }
 /// # impl DatagramProtocol for Demo {
+/// #   const INPUT_SIZE: usize = 64 * 1024;
+/// #   const OUTPUT_SIZE: usize = 64 * 1024;
 /// #   fn step(
-/// #     &mut self, _: &mut protocol::datagram::Context<'_>,
+/// #     &mut self, _: &mut protocol::datagram::Context<'_, ()>,
 /// #     _: protocol::datagram::Input<()>,
 /// #   ) -> Result<(), Self::Error> { Ok(()) }
 /// # }
@@ -109,8 +113,10 @@ pub trait DatagramProvider: Sized {
 /// #   const NAME: &'static str = "demo";
 /// # }
 /// # impl StreamProtocol for Demo {
+/// #   const INPUT_SIZE: usize = 16 * 1024;
+/// #   const OUTPUT_SIZE: usize = 16 * 1024;
 /// #   fn step(
-/// #     &mut self, _: &mut protocol::stream::Context<'_>,
+/// #     &mut self, _: &mut protocol::stream::Context<'_, ()>,
 /// #     _: protocol::stream::Input<()>,
 /// #   ) -> Result<(), Self::Error> { Ok(()) }
 /// # }
@@ -150,8 +156,10 @@ pub fn stream<P: StreamProvider>() -> Provider<Depot> {
 /// #   const NAME: &'static str = "demo";
 /// # }
 /// # impl DatagramProtocol for Demo {
+/// #   const INPUT_SIZE: usize = 64 * 1024;
+/// #   const OUTPUT_SIZE: usize = 64 * 1024;
 /// #   fn step(
-/// #     &mut self, _: &mut Context<'_>, _: Input<()>,
+/// #     &mut self, _: &mut Context<'_, ()>, _: Input<()>,
 /// #   ) -> Result<(), Self::Error> { Ok(()) }
 /// # }
 /// # struct DemoProvider;

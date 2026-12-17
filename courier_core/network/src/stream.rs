@@ -118,6 +118,15 @@ pub trait ReadHalf: Send + Sync + Sized + 'static {
     &mut self, buf: &mut [u8],
   ) -> impl Future<Output = Result<usize>> + Send;
 
+  /// Reads data from the read half into the unfilled capacity of `buf`.
+  ///
+  /// The bytes are appended to `buf`; implementations should grow `buf` and
+  /// read into its spare capacity so callers can split off the new bytes
+  /// without copying them again.
+  fn read_buf(
+    &mut self, buf: &mut bytes::BytesMut,
+  ) -> impl Future<Output = Result<usize>> + Send;
+
   /// Returns the local address of this stream.
   fn local_addr(&self) -> Result<SocketAddr>;
 

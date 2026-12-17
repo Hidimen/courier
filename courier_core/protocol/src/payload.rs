@@ -60,6 +60,24 @@ impl Payload {
     Self(Bytes::from_static(bytes))
   }
 
+  /// Creates a payload backed by an owned value without copying.
+  ///
+  /// # Examples
+  ///
+  /// ```rust
+  /// use protocol::Payload;
+  ///
+  /// let owner = std::sync::Arc::<[u8]>::from(&b"hello"[..]);
+  /// let payload = Payload::from_owner(owner);
+  /// assert_eq!(&payload[..], b"hello");
+  /// ```
+  pub fn from_owner<T>(owner: T) -> Self
+  where
+    T: AsRef<[u8]> + Send + 'static,
+  {
+    Self(Bytes::from_owner(owner))
+  }
+
   /// Returns the number of bytes in the payload.
   ///
   /// # Examples

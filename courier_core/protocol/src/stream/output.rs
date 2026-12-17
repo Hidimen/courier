@@ -19,16 +19,19 @@ pub struct Output {
 }
 
 impl Output {
-  pub const DEFAULT_BUDGET: usize = 16 * 1024;
-
-  pub fn new() -> Self {
+  pub fn new(budget: usize) -> Self {
     Self {
       parts: Vec::new(),
       copy_buf: BytesMut::new(),
       effects: EffectBuf::new(),
-      budget: Self::DEFAULT_BUDGET,
-      remaining: Self::DEFAULT_BUDGET,
+      budget,
+      remaining: budget,
     }
+  }
+
+  /// Returns the number of bytes still available in the current step.
+  pub fn remaining(&self) -> usize {
+    self.remaining
   }
 
   pub fn write(&mut self, src: &[u8]) -> usize {
@@ -53,7 +56,7 @@ impl Output {
   /// ```rust
   /// use protocol::{Payload, stream::Output};
   ///
-  /// let mut output = Output::new();
+  /// let mut output = Output::new(1024);
   /// output.write_bytes(Payload::from_static(b"hello")).unwrap();
   /// ```
   pub fn write_bytes(&mut self, bytes: Payload) -> Result<(), Payload> {
@@ -79,7 +82,7 @@ impl Output {
   /// ```rust
   /// use protocol::{Payload, stream::Output};
   ///
-  /// let mut output = Output::new();
+  /// let mut output = Output::new(1024);
   /// output.write_bytes(Payload::from_static(b"hello")).unwrap();
   ///
   /// let (parts, len) = output.take_bytes();
@@ -127,6 +130,11 @@ impl Output {
     self.effects.take_timer_effect()
   }
 
+  /// Returns `true` when at least one effect has been buffered.
+  pub fn has_effects(&self) -> bool {
+    self.effects.has_effects()
+  }
+
   pub fn take_flush_effect(&mut self) -> bool {
     self.effects.take_flush_effect()
   }
@@ -140,12 +148,6 @@ impl Output {
   }
 }
 
-impl Default for Output {
-  fn default() -> Self {
-    Self::new()
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use super::Output;
@@ -153,7 +155,7 @@ mod tests {
 
   #[test]
   fn write_bytes_never_emits_empty_payloads() {
-    let mut output = Output::new();
+    let mut output = Output::new(1024);
     output.write_bytes(Payload::from_static(b"hello")).unwrap();
 
     let (parts, len) = output.take_bytes();
@@ -163,7 +165,7 @@ mod tests {
 
   #[test]
   fn write_bytes_still_flushes_bytes_from_write() {
-    let mut output = Output::new();
+    let mut output = Output::new(1024);
     output.write(b"abc");
     output.write_bytes(Payload::from_static(b"def")).unwrap();
 

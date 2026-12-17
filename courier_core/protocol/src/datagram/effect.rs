@@ -26,6 +26,14 @@ impl EffectBuf {
     Self { flush: false, read_pause: None, close: None, timers: Vec::new() }
   }
 
+  /// Returns `true` when at least one effect has been buffered.
+  pub fn has_effects(&self) -> bool {
+    self.flush
+      || self.read_pause.is_some()
+      || self.close.is_some()
+      || !self.timers.is_empty()
+  }
+
   pub fn flush(&mut self) {
     self.flush = true;
   }

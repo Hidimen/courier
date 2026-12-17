@@ -1,19 +1,24 @@
-use std::{net::SocketAddr, time::Instant};
+use std::{future::Future, net::SocketAddr, time::Instant};
 
 use crate::{
-  Payload, TimerId,
+  CommandCell, CommandSender, Payload, Spawner, TimerId,
   datagram::{Output, close::CloseMode},
 };
 
-pub struct Context<'a> {
+pub struct Context<'a, C> {
   now: Instant,
   peer: SocketAddr,
   out: &'a mut Output,
+  commands: &'a CommandCell<C>,
+  spawner: &'a dyn Spawner,
 }
 
-impl<'a> Context<'a> {
-  pub fn new(peer: SocketAddr, out: &'a mut Output) -> Self {
-    Self { now: Instant::now(), peer, out }
+impl<'a, C> Context<'a, C> {
+  pub fn new(
+    peer: SocketAddr, out: &'a mut Output, commands: &'a CommandCell<C>,
+    spawner: &'a dyn Spawner,
+  ) -> Self {
+    Self { now: Instant::now(), peer, out, commands, spawner }
   }
 
   pub fn now(&self) -> Instant {
@@ -22,6 +27,33 @@ impl<'a> Context<'a> {
 
   pub fn peer(&self) -> SocketAddr {
     self.peer
+  }
+
+  /// Returns a cloneable sender for pushing commands into this socket.
+  pub fn command_sender(&self) -> CommandSender<C> {
+    self.commands.sender()
+  }
+
+  /// Spawns a detached task on behalf of the protocol.
+  pub fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
+    self.spawner.spawn(Box::pin(future));
+  }
+
+  /// Spawns a task whose output is delivered back as a command.
+  pub fn spawn_command(&self, future: impl Future<Output = C> + Send + 'static)
+  where
+    C: Send + 'static,
+  {
+    let sender = self.command_sender();
+    self.spawner.spawn(Box::pin(async move {
+      let command = future.await;
+      let _ = sender.send(command).await;
+    }));
+  }
+
+  /// Returns the number of bytes still available in the current output budget.
+  pub fn remaining_output(&self) -> usize {
+    self.out.remaining()
   }
 
   /// Write bytes into `buffer`.
@@ -36,12 +68,15 @@ impl<'a> Context<'a> {
   /// ```rust
   /// use std::net::{IpAddr, Ipv4Addr, SocketAddr};
   ///
-  /// use protocol::{Payload, datagram::{Context, Output}};
+  /// use protocol::{NoopSpawner, Payload, command, datagram::{Context, Output}};
   ///
-  /// let mut output = Output::new();
+  /// let mut output = Output::new(1024);
+  /// let commands = command::CommandCell::<()>::new();
   /// let mut context = Context::new(
   ///   SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
   ///   &mut output,
+  ///   &commands,
+  ///   &NoopSpawner,
   /// );
   /// context.write_bytes("1.1.1.1:8080".parse::<SocketAddr>().unwrap(), Payload::from_static(b"hello")).unwrap();
   /// ```

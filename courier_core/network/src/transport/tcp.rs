@@ -72,6 +72,13 @@ impl StreamTransport for TcpTransport {
 
     Ok(TcpStream::new(stream))
   }
+
+  async fn connect(addr: SocketAddr) -> Result<Self::Stream> {
+    let stream = tokio::net::TcpStream::connect(addr).await?;
+    stream.set_nodelay(true)?;
+
+    Ok(TcpStream::new(stream))
+  }
 }
 
 pub struct TcpStream(tokio::net::TcpStream);
@@ -133,6 +140,10 @@ pub struct TcpReadHalf(tokio::net::tcp::OwnedReadHalf);
 impl ReadHalf for TcpReadHalf {
   async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
     self.0.read(buf).await
+  }
+
+  async fn read_buf(&mut self, buf: &mut bytes::BytesMut) -> Result<usize> {
+    self.0.read_buf(buf).await
   }
 
   async fn peek(&mut self, buf: &mut [u8]) -> Result<usize> {

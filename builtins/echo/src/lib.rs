@@ -57,13 +57,19 @@ impl Protocol for EchoStreamProtocol {
 }
 
 impl stream::StreamProtocol for EchoStreamProtocol {
+  const INPUT_SIZE: usize = 16 * 1024;
+  const OUTPUT_SIZE: usize = 16 * 1024;
+
   fn step(
-    &mut self, ctx: &mut stream::Context<'_>,
+    &mut self, ctx: &mut stream::Context<'_, Self::Command>,
     input: stream::Input<Self::Command>,
   ) -> Result<(), Self::Error> {
     match input {
       stream::Input::Opened => Ok(()),
-      stream::Input::Closed(_) => Ok(()),
+      stream::Input::Closed(_) => {
+        ctx.close(stream::close::CloseMode::Graceful);
+        Ok(())
+      },
       stream::Input::Data(bytes) => {
         let mut response = bytes.to_vec();
         append_suffix(&mut response);
@@ -94,8 +100,11 @@ impl Protocol for EchoDatagramProtocol {
 }
 
 impl datagram::DatagramProtocol for EchoDatagramProtocol {
+  const INPUT_SIZE: usize = 64 * 1024;
+  const OUTPUT_SIZE: usize = 64 * 1024;
+
   fn step(
-    &mut self, ctx: &mut datagram::Context<'_>,
+    &mut self, ctx: &mut datagram::Context<'_, Self::Command>,
     input: datagram::Input<Self::Command>,
   ) -> Result<(), Self::Error> {
     match input {
