@@ -92,6 +92,37 @@ impl Output {
     (take(&mut self.parts), len)
   }
 
+  /// Moves every buffered datagram into `dst` and returns the total byte
+  /// length.
+  ///
+  /// Unlike [`take_bytes`](Self::take_bytes), the internal payload vector is
+  /// drained in place so its capacity is kept for the next step.
+  ///
+  /// # Examples
+  ///
+  /// ```rust
+  /// use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+  ///
+  /// use protocol::{Payload, datagram::Output};
+  ///
+  /// let mut output = Output::new(1024);
+  /// let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+  /// output.write_bytes(peer, Payload::from_static(b"hello")).unwrap();
+  ///
+  /// let mut dst = Vec::new();
+  /// let len = output.take_bytes_into(&mut dst);
+  /// assert_eq!(len, 5);
+  /// assert_eq!(dst.len(), 1);
+  /// ```
+  pub fn take_bytes_into(
+    &mut self, dst: &mut Vec<(SocketAddr, Payload)>,
+  ) -> usize {
+    let len = self.budget - self.remaining;
+    self.remaining = self.budget;
+    dst.append(&mut self.parts);
+    len
+  }
+
   pub fn flush(&mut self) {
     self.effects.flush();
   }

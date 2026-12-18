@@ -7,6 +7,7 @@
 //! its own condition so a paused read cannot hide the other branches.
 
 use std::{
+  future::Future,
   io::{self, ErrorKind},
   net::SocketAddr,
   pin::Pin,
@@ -137,9 +138,7 @@ impl<P: DatagramProtocol> Proto<P> {
   fn collect_output(
     &mut self, pending: &mut Vec<(SocketAddr, Payload)>,
   ) -> usize {
-    let (parts, len) = self.output.take_bytes();
-    pending.extend(parts);
-    len
+    self.output.take_bytes_into(pending)
   }
 }
 
@@ -190,8 +189,11 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
   }
 
   async fn run(mut self, shutdown: &ShutdownHandle) {
+    let shutdown_wait = shutdown.wait();
+    tokio::pin!(shutdown_wait);
+
     loop {
-      if self.tick(shutdown).await == Flow::Stop {
+      if self.tick(shutdown_wait.as_mut()).await == Flow::Stop {
         break;
       }
     }
@@ -199,7 +201,9 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
 
   /// Runs one iteration: deliver `Opened` or wait for an event, feed it to the
   /// protocol, then apply the effects and send what it produced.
-  async fn tick(&mut self, shutdown: &ShutdownHandle) -> Flow {
+  async fn tick<F: Future<Output = ()>>(
+    &mut self, shutdown_wait: Pin<&mut F>,
+  ) -> Flow {
     if !self.opened {
       self.opened = true;
       if self.feed(Input::Opened) == Flow::Stop {
@@ -210,7 +214,7 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
       return self.settle(close_mode).await;
     }
 
-    let flow = match self.next_event(shutdown).await {
+    let flow = match self.next_event(shutdown_wait).await {
       Wake::Shutdown => Flow::Stop,
       Wake::ProtocolPending => Flow::Continue,
       Wake::ProtocolReady => {
@@ -264,8 +268,8 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
 
   /// Races every event source. Each branch carries its own precondition, so
   /// a paused read cannot stall the protocol or the timers.
-  async fn next_event(
-    &mut self, shutdown: &ShutdownHandle,
+  async fn next_event<F: Future<Output = ()>>(
+    &mut self, mut shutdown_wait: Pin<&mut F>,
   ) -> Wake<P::Command, P::Error> {
     loop {
       let next = self.timers.next_due();
@@ -306,6 +310,33 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
           Err(e) => Wake::Failed(e),
         },
         wake = std::future::poll_fn(|cx| {
+          if can_command {
+            match commands.poll_recv(cx) {
+              Poll::Ready(Some(command)) => {
+                return Poll::Ready(Wake::Command(Some(command)));
+              },
+              Poll::Ready(None) => {
+                return Poll::Ready(Wake::Command(None));
+              },
+              Poll::Pending => {},
+            }
+          }
+
+          if let Some(id) = due.filter(|_| !*closed_delivered)
+            && let Some(sleep) = sleep.as_mut()
+            && Future::poll(sleep.as_mut(), cx).is_ready()
+          {
+            return Poll::Ready(Wake::Timer(id));
+          }
+
+          if Future::poll(shutdown_wait.as_mut(), cx).is_ready() {
+            return Poll::Ready(Wake::Shutdown);
+          }
+
+          if !can_poll {
+            return Poll::Pending;
+          }
+
           let was_active = commands.is_active();
           let poll = proto.poll(commands, cx.waker());
           let produced = proto.collect_output(pending);
@@ -323,20 +354,7 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
             Poll::Ready(Ok(())) => Poll::Ready(Wake::ProtocolReady),
             Poll::Ready(Err(e)) => Poll::Ready(Wake::ProtocolError(e)),
           }
-        }), if can_poll => wake,
-        command = std::future::poll_fn(|cx| commands.poll_recv(cx)), if can_command => {
-          Wake::Command(command)
-        },
-        _ = async {
-          sleep
-            .as_mut()
-            .expect("a due timer has an armed sleep")
-            .as_mut()
-            .await
-        }, if due.is_some() && !*closed_delivered => {
-          Wake::Timer(due.expect("the timer branch requires a due timer"))
-        },
-        _ = shutdown.wait() => Wake::Shutdown,
+        }) => wake,
       };
 
       match wake {

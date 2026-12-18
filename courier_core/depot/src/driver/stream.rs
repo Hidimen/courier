@@ -125,8 +125,8 @@ impl<P: StreamProtocol> Proto<P> {
   }
 
   fn collect_output(&mut self, pending: &mut Pending) -> usize {
-    let (data, len) = self.output.take_bytes();
-    pending.push(data, len);
+    let len = self.output.take_bytes_into(&mut pending.queue);
+    pending.bytes += len;
     len
   }
 }
@@ -147,11 +147,6 @@ impl Pending {
       low_watermark: 32 * 1024,
       high_watermark: 64 * 1024,
     }
-  }
-
-  fn push(&mut self, parts: Vec<Payload>, len: usize) {
-    self.queue.extend(parts);
-    self.bytes += len;
   }
 
   fn is_empty(&self) -> bool {
@@ -266,8 +261,11 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
   }
 
   async fn run(mut self, shutdown: &ShutdownHandle) {
+    let shutdown_wait = shutdown.wait();
+    tokio::pin!(shutdown_wait);
+
     loop {
-      if self.tick(shutdown).await == Flow::Stop {
+      if self.tick(shutdown_wait.as_mut()).await == Flow::Stop {
         break;
       }
     }
@@ -275,7 +273,9 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
 
   /// Runs one iteration: deliver `Opened` or wait for an event, feed it to the
   /// protocol, then apply the effects and advance the write side.
-  async fn tick(&mut self, shutdown: &ShutdownHandle) -> Flow {
+  async fn tick<F: Future<Output = ()>>(
+    &mut self, shutdown_wait: Pin<&mut F>,
+  ) -> Flow {
     if !self.opened {
       self.opened = true;
       if self.feed(Input::Opened) == Flow::Stop {
@@ -286,7 +286,7 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
       return self.settle(flush, close_mode).await;
     }
 
-    let flow = match self.next_event(shutdown).await {
+    let flow = match self.next_event(shutdown_wait).await {
       Wake::Shutdown => Flow::Stop,
       Wake::Writable => Flow::Continue,
       Wake::ProtocolPending => Flow::Continue,
@@ -346,8 +346,8 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
 
   /// Races every event source. Each branch carries its own precondition, so
   /// backpressure on one direction cannot stall the others.
-  async fn next_event(
-    &mut self, shutdown: &ShutdownHandle,
+  async fn next_event<F: Future<Output = ()>>(
+    &mut self, mut shutdown_wait: Pin<&mut F>,
   ) -> Wake<P::Command, P::Error> {
     loop {
       let next = self.timers.next_due();
@@ -384,6 +384,7 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
         protocol_ready,
         ..
       } = self;
+      let Io { read, write } = &mut *io;
 
       let can_read = !*input_paused && !*output_blocked && !*read_done;
       let can_poll = !*output_blocked && !*closed_delivered && !*protocol_ready;
@@ -391,12 +392,39 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
       let can_command = commands.is_active();
 
       let wake = tokio::select! {
-        result = io.read.read_buf(buf), if can_read => match result {
+        result = read.read_buf(buf), if can_read => match result {
           Ok(0) => Wake::Eof,
           Ok(bytes_read) => Wake::Data(bytes_read),
           Err(e) => Wake::Failed(e),
         },
         wake = std::future::poll_fn(|cx| {
+          if can_command {
+            match commands.poll_recv(cx) {
+              Poll::Ready(Some(command)) => {
+                return Poll::Ready(Wake::Command(Some(command)));
+              },
+              Poll::Ready(None) => {
+                return Poll::Ready(Wake::Command(None));
+              },
+              Poll::Pending => {},
+            }
+          }
+
+          if let Some(id) = due.filter(|_| !*closed_delivered)
+            && let Some(sleep) = sleep.as_mut()
+            && Future::poll(sleep.as_mut(), cx).is_ready()
+          {
+            return Poll::Ready(Wake::Timer(id));
+          }
+
+          if Future::poll(shutdown_wait.as_mut(), cx).is_ready() {
+            return Poll::Ready(Wake::Shutdown);
+          }
+
+          if !can_poll {
+            return Poll::Pending;
+          }
+
           let was_active = commands.is_active();
           let poll = proto.poll(commands, cx.waker());
           let produced = proto.collect_output(pending);
@@ -414,24 +442,8 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
             Poll::Ready(Ok(())) => Poll::Ready(Wake::ProtocolReady),
             Poll::Ready(Err(e)) => Poll::Ready(Wake::ProtocolError(e)),
           }
-        }), if can_poll => wake,
-        _ = async {
-          sleep
-            .as_mut()
-            .expect("a due timer has an armed sleep")
-            .as_mut()
-            .await
-        }, if due.is_some() && !*closed_delivered => {
-          Wake::Timer(due.expect("the timer branch requires a due timer"))
-        },
-        _ = io.write.writable(), if can_write => Wake::Writable,
-        command = std::future::poll_fn(|cx| commands.poll_recv(cx)), if can_command => {
-          match command {
-            Some(command) => Wake::Command(Some(command)),
-            None => Wake::Command(None),
-          }
-        },
-        _ = shutdown.wait() => Wake::Shutdown,
+        }) => wake,
+        _ = write.writable(), if can_write => Wake::Writable,
       };
 
       match wake {
