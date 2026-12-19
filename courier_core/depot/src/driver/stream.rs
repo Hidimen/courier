@@ -1,7 +1,7 @@
 use std::{
   collections::VecDeque,
   future::Future,
-  io::{self, ErrorKind},
+  io::{self, ErrorKind, IoSlice},
   net::SocketAddr,
   pin::Pin,
   sync::Arc,
@@ -131,6 +131,15 @@ impl<P: StreamProtocol> Proto<P> {
   }
 }
 
+/// Outcome of one non-blocking attempt to drain the pending write queue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TryWrite {
+  /// The queue was drained completely.
+  Drained,
+  /// The transport would block; wait for writability before retrying.
+  WouldBlock,
+}
+
 /// The buffers queued for the write half and their watermarks.
 struct Pending {
   queue: VecDeque<Payload>,
@@ -140,17 +149,11 @@ struct Pending {
 }
 
 impl Pending {
-  fn new() -> Self {
-    Self {
-      queue: VecDeque::new(),
-      bytes: 0,
-      low_watermark: 32 * 1024,
-      high_watermark: 64 * 1024,
-    }
-  }
+  fn new(output_size: usize) -> Self {
+    let low_watermark = output_size / 5;
+    let high_watermark = (output_size - low_watermark).max(1);
 
-  fn is_empty(&self) -> bool {
-    self.bytes == 0
+    Self { queue: VecDeque::new(), bytes: 0, low_watermark, high_watermark }
   }
 
   fn clear(&mut self) {
@@ -158,35 +161,67 @@ impl Pending {
     self.bytes = 0;
   }
 
-  fn try_write<W: WriteHalf>(&mut self, dst: &mut W) -> io::Result<()> {
-    while let Some(bytes) = self.queue.front() {
-      if bytes.is_empty() {
+  fn try_write<W: WriteHalf>(&mut self, dst: &mut W) -> io::Result<TryWrite> {
+    const MAX_IOVECS: usize = 16;
+
+    loop {
+      while matches!(self.queue.front(), Some(bytes) if bytes.is_empty()) {
         self.queue.pop_front();
-        continue;
       }
 
-      match dst.try_write(bytes) {
+      if self.queue.is_empty() {
+        return Ok(TryWrite::Drained);
+      }
+
+      let mut bufs = [IoSlice::new(&[]); MAX_IOVECS];
+      let mut count = 0;
+      for bytes in &self.queue {
+        if bytes.is_empty() {
+          continue;
+        }
+
+        if count == MAX_IOVECS {
+          break;
+        }
+
+        bufs[count] = IoSlice::new(bytes);
+        count += 1;
+      }
+
+      let written = match dst.try_write_vectored(&bufs[..count]) {
         Ok(0) => {
           return Err(io::Error::new(
             ErrorKind::WriteZero,
-            "try_write returned 0",
+            "try_write_vectored returned 0",
           ));
         },
-        Ok(n) => {
-          self.bytes -= n;
-          if n == bytes.len() {
-            self.queue.pop_front();
-          } else {
-            let front = self.queue.front_mut().unwrap();
-            *front = front.slice(n..);
-          }
+        Ok(n) => n,
+        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+          return Ok(TryWrite::WouldBlock);
         },
-        Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
         Err(e) => return Err(e),
+      };
+
+      let mut remaining = written;
+      while remaining > 0 {
+        let Some(front) = self.queue.front_mut() else { break };
+
+        if front.is_empty() {
+          self.queue.pop_front();
+          continue;
+        }
+
+        if remaining >= front.len() {
+          remaining -= front.len();
+          self.bytes -= front.len();
+          self.queue.pop_front();
+        } else {
+          self.bytes -= remaining;
+          *front = front.slice(remaining..);
+          remaining = 0;
+        }
       }
     }
-
-    Ok(())
   }
 
   async fn drain<W: WriteHalf>(&mut self, dst: &mut W) -> io::Result<()> {
@@ -222,6 +257,9 @@ struct StreamDriver<P: StreamProtocol, S: Stream> {
   input_paused: bool,
   /// Queued bytes crossed the high watermark; stop reading and producing.
   output_blocked: bool,
+  /// The last non-blocking write hit `WouldBlock`; retry only after the write
+  /// half reports writable again.
+  write_blocked: bool,
   /// The read half reached a terminal state.
   read_done: bool,
   /// The write half has been shut down.
@@ -243,7 +281,7 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
       io: Io { read, write },
       proto: Proto::new(protocol, peer),
       buf: BytesMut::with_capacity(P::INPUT_SIZE.max(1)),
-      pending: Pending::new(),
+      pending: Pending::new(P::OUTPUT_SIZE),
       timers: TimerSet::new(),
       // A `Sleep` is created only when a timer is first armed, then reused
       // and re-armed when the earliest deadline changes.
@@ -252,6 +290,7 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
       commands: CommandCell::new(),
       input_paused: false,
       output_blocked: false,
+      write_blocked: false,
       read_done: false,
       write_closed: false,
       closed_delivered: false,
@@ -288,7 +327,10 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
 
     let flow = match self.next_event(shutdown_wait).await {
       Wake::Shutdown => Flow::Stop,
-      Wake::Writable => Flow::Continue,
+      Wake::Writable => {
+        self.write_blocked = false;
+        Flow::Continue
+      },
       Wake::ProtocolPending => Flow::Continue,
       Wake::ProtocolReady => {
         self.protocol_ready = true;
@@ -378,6 +420,7 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
         commands,
         input_paused,
         output_blocked,
+        write_blocked,
         read_done,
         write_closed,
         closed_delivered,
@@ -388,7 +431,7 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
 
       let can_read = !*input_paused && !*output_blocked && !*read_done;
       let can_poll = !*output_blocked && !*closed_delivered && !*protocol_ready;
-      let can_write = !pending.is_empty() && !*write_closed;
+      let can_write = *write_blocked && !*write_closed;
       let can_command = commands.is_active();
 
       let wake = tokio::select! {
@@ -529,25 +572,41 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
   fn try_write(&mut self) -> Flow {
     if self.write_closed {
       self.pending.clear();
+      self.write_blocked = false;
       return Flow::Continue;
     }
 
-    if let Err(e) = self.pending.try_write(&mut self.io.write) {
-      match e.kind() {
-        ErrorKind::WriteZero => {
-          error!("It seems that a stream cannot accept any bytes");
-        },
-        _ => {
-          error!(
-            "An unrecoverable error occurred when writing bytes into stream: {}",
-            e
-          );
-        },
-      }
-
-      return Flow::Stop;
+    if self.write_blocked {
+      self.refresh_backpressure();
+      return Flow::Continue;
     }
 
+    match self.pending.try_write(&mut self.io.write) {
+      Ok(TryWrite::Drained) => self.write_blocked = false,
+      Ok(TryWrite::WouldBlock) => self.write_blocked = true,
+      Err(e) => {
+        match e.kind() {
+          ErrorKind::WriteZero => {
+            error!("It seems that a stream cannot accept any bytes");
+          },
+          _ => {
+            error!(
+              "An unrecoverable error occurred when writing bytes into stream: {}",
+              e
+            );
+          },
+        }
+
+        return Flow::Stop;
+      },
+    }
+
+    self.refresh_backpressure();
+    Flow::Continue
+  }
+
+  /// Updates the backpressure flag from the current queued byte count.
+  fn refresh_backpressure(&mut self) {
     self.output_blocked = if self.pending.bytes >= self.pending.high_watermark {
       true
     } else if self.pending.bytes <= self.pending.low_watermark {
@@ -555,8 +614,6 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
     } else {
       self.output_blocked
     };
-
-    Flow::Continue
   }
 
   async fn handle_close(&mut self, mode: Option<CloseMode>) -> Flow {
@@ -570,6 +627,7 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
         }
 
         self.pending.clear();
+        self.write_blocked = false;
         self.write_closed = true;
         Flow::Stop
       },
@@ -586,6 +644,7 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
           return Flow::Stop;
         }
         self.pending.clear();
+        self.write_blocked = false;
         if let Err(e) = self.io.write.flush().await {
           error!("An unrecoverable error occurred when flushing: {}", e);
         }
@@ -617,6 +676,7 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
           return Flow::Stop;
         }
         self.pending.clear();
+        self.write_blocked = false;
         if let Err(e) = self.io.write.flush().await {
           error!("An unrecoverable error occurred when flushing: {}", e);
         }
@@ -651,6 +711,7 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
       );
     }
     self.pending.clear();
+    self.write_blocked = false;
     if let Err(e) = self.io.write.flush().await {
       error!("An unrecoverable error occurred when flushing: {}", e);
     }

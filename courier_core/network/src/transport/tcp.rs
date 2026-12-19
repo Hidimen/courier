@@ -1,5 +1,5 @@
 use std::{
-  io::Result,
+  io::{IoSlice, Result},
   net::{SocketAddr, TcpListener},
   task::{Context, Poll},
 };
@@ -187,6 +187,10 @@ impl WriteHalf for TcpWriteHalf {
 
   fn try_write(&self, buf: &[u8]) -> Result<usize> {
     self.0.try_write(buf)
+  }
+
+  fn try_write_vectored(&self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+    self.0.try_write_vectored(bufs)
   }
 
   async fn flush(&mut self) -> Result<()> {

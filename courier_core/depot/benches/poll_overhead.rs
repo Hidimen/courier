@@ -46,6 +46,15 @@ const PIPELINE_BATCH: usize = 16;
 const STREAM_RESPONSE: usize = 64 * 1024;
 const STREAM_CHUNK: usize = 16 * 1024;
 const STREAM_REQUESTS_PER_CONNECTION: u64 = 2_000;
+const MULTIPART_HEADER: usize = 64;
+const MULTIPART_BODY: usize = 1024;
+const MULTIPART_TRAILER: usize = 32;
+const MULTIPART_PAYLOAD: usize =
+  MULTIPART_HEADER + MULTIPART_BODY + MULTIPART_TRAILER;
+const MULTIPART_HEADER_BYTES: [u8; MULTIPART_HEADER] = [b'H'; MULTIPART_HEADER];
+const MULTIPART_BODY_BYTES: [u8; MULTIPART_BODY] = [b'B'; MULTIPART_BODY];
+const MULTIPART_TRAILER_BYTES: [u8; MULTIPART_TRAILER] =
+  [b'T'; MULTIPART_TRAILER];
 
 /// The echo protocol used by the benchmark, equivalent to the raw echo loop.
 struct BenchEcho;
@@ -157,6 +166,56 @@ impl StreamProvider for BenchStreamProvider {
   }
 }
 
+/// Emits a fixed-size response split into three payloads (header, body and
+/// trailer), exercising the driver's vectored write path.
+struct BenchMultiPart;
+
+impl Protocol for BenchMultiPart {
+  type Command = ();
+  type Error = io::Error;
+
+  const NAME: &'static str = "bench:multipart";
+}
+
+impl StreamProtocol for BenchMultiPart {
+  const INPUT_SIZE: usize = 16 * 1024;
+  const OUTPUT_SIZE: usize = 16 * 1024;
+
+  fn step(
+    &mut self, ctx: &mut Context<'_, Self::Command>,
+    input: Input<Self::Command>,
+  ) -> Result<(), Self::Error> {
+    match input {
+      Input::Data(_) => {
+        let _ = ctx
+          .write_bytes(protocol::Payload::from_static(&MULTIPART_HEADER_BYTES));
+        let _ = ctx
+          .write_bytes(protocol::Payload::from_static(&MULTIPART_BODY_BYTES));
+        let _ = ctx.write_bytes(protocol::Payload::from_static(
+          &MULTIPART_TRAILER_BYTES,
+        ));
+        Ok(())
+      },
+      Input::Closed(_) => {
+        ctx.close(CloseMode::Graceful);
+        Ok(())
+      },
+      _ => Ok(()),
+    }
+  }
+}
+
+struct BenchMultiPartProvider;
+
+impl StreamProvider for BenchMultiPartProvider {
+  type Transport = TcpTransport;
+  type Protocol = BenchMultiPart;
+
+  fn protocol() -> Self::Protocol {
+    BenchMultiPart
+  }
+}
+
 fn free_port() -> SocketAddr {
   let listener = TcpListener::bind("127.0.0.1:0").expect("reserve port");
   let addr = listener.local_addr().expect("local addr");
@@ -167,8 +226,11 @@ fn free_port() -> SocketAddr {
 enum ServerKind {
   Raw,
   RawStreaming,
+  RawMultiPart,
+  RawMultiPartContiguous,
   Framework,
   Streaming,
+  MultiPart,
 }
 
 async fn run_depot<P: StreamProvider>(
@@ -247,6 +309,44 @@ impl Server {
             ServerKind::Streaming => {
               run_depot::<BenchStreamProvider>(addr, ready_tx, stop_rx).await;
             },
+            ServerKind::MultiPart => {
+              run_depot::<BenchMultiPartProvider>(addr, ready_tx, stop_rx)
+                .await;
+            },
+            ServerKind::RawMultiPart => {
+              let listener = TokioTcpListener::bind(addr)
+                .await
+                .expect("bind raw multipart server");
+              ready_tx.send(()).expect("signal raw multipart ready");
+
+              loop {
+                tokio::select! {
+                  _ = &mut stop_rx => break,
+                  accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    let _ = stream.set_nodelay(true);
+                    tokio::spawn(raw_multipart_server(stream));
+                  },
+                }
+              }
+            },
+            ServerKind::RawMultiPartContiguous => {
+              let listener = TokioTcpListener::bind(addr)
+                .await
+                .expect("bind raw contiguous multipart server");
+              ready_tx.send(()).expect("signal raw contiguous multipart ready");
+
+              loop {
+                tokio::select! {
+                  _ = &mut stop_rx => break,
+                  accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    let _ = stream.set_nodelay(true);
+                    tokio::spawn(raw_multipart_contiguous_server(stream));
+                  },
+                }
+              }
+            },
           }
         });
       })
@@ -277,6 +377,36 @@ impl Drop for Server {
 async fn raw_streaming_server(mut stream: TcpStream) {
   let mut request = [0u8; 1];
   let response = vec![0xCDu8; STREAM_RESPONSE];
+
+  while stream.read_exact(&mut request).await.is_ok() {
+    if stream.write_all(&response).await.is_err() {
+      break;
+    }
+  }
+}
+
+async fn raw_multipart_server(mut stream: TcpStream) {
+  let header = vec![b'H'; MULTIPART_HEADER];
+  let body = vec![b'B'; MULTIPART_BODY];
+  let trailer = vec![b'T'; MULTIPART_TRAILER];
+  let mut request = [0u8; 1];
+
+  while stream.read_exact(&mut request).await.is_ok() {
+    if stream.write_all(&header).await.is_err()
+      || stream.write_all(&body).await.is_err()
+      || stream.write_all(&trailer).await.is_err()
+    {
+      break;
+    }
+  }
+}
+
+async fn raw_multipart_contiguous_server(mut stream: TcpStream) {
+  let mut response = Vec::with_capacity(MULTIPART_PAYLOAD);
+  response.extend_from_slice(&MULTIPART_HEADER_BYTES);
+  response.extend_from_slice(&MULTIPART_BODY_BYTES);
+  response.extend_from_slice(&MULTIPART_TRAILER_BYTES);
+  let mut request = [0u8; 1];
 
   while stream.read_exact(&mut request).await.is_ok() {
     if stream.write_all(&response).await.is_err() {
@@ -442,7 +572,7 @@ async fn stream_request(addr: SocketAddr, requests: u64) -> Duration {
   start.elapsed()
 }
 
-fn bench_streaming(addr: SocketAddr) -> f64 {
+fn bench_streaming(label: &str, addr: SocketAddr) -> f64 {
   let runtime = tokio::runtime::Builder::new_current_thread()
     .enable_all()
     .build()
@@ -456,10 +586,54 @@ fn bench_streaming(addr: SocketAddr) -> f64 {
   let throughput = rate * STREAM_RESPONSE as f64 / 1_048_576.0;
 
   println!(
-    "streaming  response={}B chunks={} requests={} \
+    "{label:<10} response={}B chunks={} requests={} \
      {:.0} req/s {:.1} MB/s {:.2} us/req",
     STREAM_RESPONSE,
     STREAM_RESPONSE / STREAM_CHUNK,
+    STREAM_REQUESTS_PER_CONNECTION,
+    rate,
+    throughput,
+    seconds * 1e6 / STREAM_REQUESTS_PER_CONNECTION as f64,
+  );
+
+  rate
+}
+
+async fn multipart_request(addr: SocketAddr, requests: u64) -> Duration {
+  let stream = TcpStream::connect(addr).await.expect("connect multipart");
+  stream.set_nodelay(true).expect("nodelay");
+  let (mut read, mut write) = stream.into_split();
+  let request = [0xABu8; 1];
+  let mut response = vec![0u8; MULTIPART_PAYLOAD];
+
+  let start = Instant::now();
+  for _ in 0..requests {
+    write.write_all(&request).await.expect("write multipart request");
+    read.read_exact(&mut response).await.expect("read multipart response");
+  }
+
+  start.elapsed()
+}
+
+fn bench_multipart(label: &str, addr: SocketAddr) -> f64 {
+  let runtime = tokio::runtime::Builder::new_current_thread()
+    .enable_all()
+    .build()
+    .expect("multipart client runtime");
+
+  runtime.block_on(multipart_request(addr, STREAM_REQUESTS_PER_CONNECTION));
+  let elapsed =
+    runtime.block_on(multipart_request(addr, STREAM_REQUESTS_PER_CONNECTION));
+  let seconds = elapsed.as_secs_f64();
+  let rate = STREAM_REQUESTS_PER_CONNECTION as f64 / seconds;
+  let throughput = rate * MULTIPART_PAYLOAD as f64 / 1_048_576.0;
+
+  println!(
+    "{label:<10} header={}B body={}B trailer={}B requests={} \
+     {:.0} req/s {:.1} MB/s {:.2} us/req",
+    MULTIPART_HEADER,
+    MULTIPART_BODY,
+    MULTIPART_TRAILER,
     STREAM_REQUESTS_PER_CONNECTION,
     rate,
     throughput,
@@ -643,6 +817,19 @@ fn main() {
   let mut raw_streaming =
     Server::start(ServerKind::RawStreaming, raw_streaming_addr);
 
+  let multipart_addr = free_port();
+  let mut multipart = Server::start(ServerKind::MultiPart, multipart_addr);
+
+  let raw_multipart_addr = free_port();
+  let mut raw_multipart =
+    Server::start(ServerKind::RawMultiPart, raw_multipart_addr);
+
+  let raw_multipart_contiguous_addr = free_port();
+  let mut raw_multipart_contiguous = Server::start(
+    ServerKind::RawMultiPartContiguous,
+    raw_multipart_contiguous_addr,
+  );
+
   println!(
     "== sequential ping-pong (single connection, median of {LATENCY_ROUNDS} rounds) =="
   );
@@ -677,16 +864,33 @@ fn main() {
   }
 
   println!("== streaming response (64 KiB in 16 KiB chunks) ==");
-  let framework_stream = bench_streaming(streaming.addr);
-  let raw_stream = bench_streaming(raw_streaming.addr);
+  let framework_stream = bench_streaming("framework", streaming.addr);
+  let raw_stream = bench_streaming("raw tokio", raw_streaming.addr);
   println!(
     "framework/raw streaming ratio: {:.2}x",
     framework_stream / raw_stream
   );
 
+  println!("== multi-payload response (header + body + trailer) ==");
+  let framework_multipart = bench_multipart("framework", multipart.addr);
+  let raw_multipart_rate = bench_multipart("raw tokio", raw_multipart.addr);
+  println!(
+    "framework/raw(3 writes) multipart ratio: {:.2}x",
+    framework_multipart / raw_multipart_rate
+  );
+  let raw_contiguous_rate =
+    bench_multipart("raw contig", raw_multipart_contiguous.addr);
+  println!(
+    "framework/raw(contiguous) multipart ratio: {:.2}x",
+    framework_multipart / raw_contiguous_rate
+  );
+
   println!("== flamegraph ==");
   profile_framework(framework.addr);
 
+  raw_multipart_contiguous.stop();
+  raw_multipart.stop();
+  multipart.stop();
   raw_streaming.stop();
   raw.stop();
   streaming.stop();
