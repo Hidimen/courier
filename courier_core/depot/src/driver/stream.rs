@@ -202,39 +202,74 @@ impl Pending {
         Err(e) => return Err(e),
       };
 
-      let mut remaining = written;
-      while remaining > 0 {
-        let Some(front) = self.queue.front_mut() else { break };
+      self.consume_written(written);
+    }
+  }
 
-        if front.is_empty() {
-          self.queue.pop_front();
-          continue;
-        }
+  /// Removes `written` bytes from the front of the queue, splitting the
+  /// front payload when only part of it was accepted.
+  fn consume_written(&mut self, mut written: usize) {
+    while written > 0 {
+      let Some(front) = self.queue.front_mut() else { break };
 
-        if remaining >= front.len() {
-          remaining -= front.len();
-          self.bytes -= front.len();
-          self.queue.pop_front();
-        } else {
-          self.bytes -= remaining;
-          *front = front.slice(remaining..);
-          remaining = 0;
-        }
+      if front.is_empty() {
+        self.queue.pop_front();
+        continue;
+      }
+
+      if written >= front.len() {
+        written -= front.len();
+        self.bytes -= front.len();
+        self.queue.pop_front();
+      } else {
+        self.bytes -= written;
+        *front = front.slice(written..);
+        written = 0;
       }
     }
   }
 
+  /// Writes the whole queue using batched vectored writes, waiting for
+  /// writability whenever the transport would block.
   async fn drain<W: WriteHalf>(&mut self, dst: &mut W) -> io::Result<()> {
-    while let Some(bytes) = self.queue.pop_front() {
-      if bytes.is_empty() {
-        continue;
+    const MAX_IOVECS: usize = 16;
+
+    loop {
+      while matches!(self.queue.front(), Some(bytes) if bytes.is_empty()) {
+        self.queue.pop_front();
       }
 
-      dst.write_all(&bytes).await?;
-      self.bytes -= bytes.len();
-    }
+      if self.queue.is_empty() {
+        return Ok(());
+      }
 
-    Ok(())
+      let mut bufs = [IoSlice::new(&[]); MAX_IOVECS];
+      let mut count = 0;
+      for bytes in &self.queue {
+        if bytes.is_empty() {
+          continue;
+        }
+
+        if count == MAX_IOVECS {
+          break;
+        }
+
+        bufs[count] = IoSlice::new(bytes);
+        count += 1;
+      }
+
+      match dst.try_write_vectored(&bufs[..count]) {
+        Ok(0) => {
+          return Err(io::Error::new(
+            ErrorKind::WriteZero,
+            "try_write_vectored returned 0",
+          ));
+        },
+        Ok(written) => self.consume_written(written),
+        Err(e) if e.kind() == ErrorKind::WouldBlock => dst.writable().await?,
+        Err(e) => return Err(e),
+      }
+    }
   }
 }
 
@@ -280,7 +315,9 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
     Self {
       io: Io { read, write },
       proto: Proto::new(protocol, peer),
-      buf: BytesMut::with_capacity(P::INPUT_SIZE.max(1)),
+      // Allocated on the first read attempt so idle connections do not hold
+      // an input buffer.
+      buf: BytesMut::new(),
       pending: Pending::new(P::OUTPUT_SIZE),
       timers: TimerSet::new(),
       // A `Sleep` is created only when a timer is first armed, then reused
@@ -406,9 +443,13 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
 
       let due = next.map(|(_, id)| id);
 
-      let input_size = P::INPUT_SIZE.max(1);
-      if self.buf.capacity() - self.buf.len() < input_size {
-        self.buf.reserve(input_size);
+      let can_read =
+        !self.input_paused && !self.output_blocked && !self.read_done;
+      if can_read {
+        let input_size = P::INPUT_SIZE.max(1);
+        if self.buf.capacity() - self.buf.len() < input_size {
+          self.buf.reserve(input_size);
+        }
       }
 
       let Self {
