@@ -1,5 +1,5 @@
 use std::{
-  io::{Error, ErrorKind, Result},
+  io::{Error, ErrorKind, IoSlice, Result},
   net::SocketAddr,
   task::{Context, Poll},
 };
@@ -118,6 +118,15 @@ pub trait ReadHalf: Send + Sync + Sized + 'static {
     &mut self, buf: &mut [u8],
   ) -> impl Future<Output = Result<usize>> + Send;
 
+  /// Reads data from the read half into the unfilled capacity of `buf`.
+  ///
+  /// The bytes are appended to `buf`; implementations should grow `buf` and
+  /// read into its spare capacity so callers can split off the new bytes
+  /// without copying them again.
+  fn read_buf(
+    &mut self, buf: &mut bytes::BytesMut,
+  ) -> impl Future<Output = Result<usize>> + Send;
+
   /// Returns the local address of this stream.
   fn local_addr(&self) -> Result<SocketAddr>;
 
@@ -201,6 +210,22 @@ pub trait WriteHalf: Send + Sync + Sized + 'static {
   ///   block.
   /// - `Err(e)` — a fatal error (broken pipe, etc.).
   fn try_write(&self, buf: &[u8]) -> Result<usize>;
+
+  /// Attempts a non-blocking vectored write to the write half.
+  ///
+  /// Returns immediately with the same error semantics as
+  /// [`try_write`](Self::try_write). The default implementation writes the
+  /// first non-empty buffer so transports without native gather support stay
+  /// correct.
+  fn try_write_vectored(&self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+    for buf in bufs {
+      if !buf.is_empty() {
+        return self.try_write(buf);
+      }
+    }
+
+    Ok(0)
+  }
 
   fn write_all(
     &mut self, mut buf: &[u8],

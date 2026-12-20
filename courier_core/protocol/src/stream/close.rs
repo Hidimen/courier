@@ -10,5 +10,6 @@ pub enum CloseReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseMode {
   Graceful,
+  Half,
   Abort,
 }

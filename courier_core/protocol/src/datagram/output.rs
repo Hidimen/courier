@@ -16,15 +16,18 @@ pub struct Output {
 }
 
 impl Output {
-  pub const DEFAULT_BUDGET: usize = 16 * 1024;
-
-  pub fn new() -> Self {
+  pub fn new(budget: usize) -> Self {
     Self {
       parts: Vec::new(),
       effects: EffectBuf::new(),
-      budget: Self::DEFAULT_BUDGET,
-      remaining: Self::DEFAULT_BUDGET,
+      budget,
+      remaining: budget,
     }
+  }
+
+  /// Returns the number of bytes still available in the current step.
+  pub fn remaining(&self) -> usize {
+    self.remaining
   }
 
   /// Write bytes into `buffer`.
@@ -41,7 +44,7 @@ impl Output {
   ///
   /// use protocol::{Payload, datagram::Output};
   ///
-  /// let mut output = Output::new();
+  /// let mut output = Output::new(1024);
   /// let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
   /// assert!(output.write_bytes(peer, Payload::from_static(b"hello")).is_ok());
   /// ```
@@ -75,7 +78,7 @@ impl Output {
   ///
   /// use protocol::{Payload, datagram::Output};
   ///
-  /// let mut output = Output::new();
+  /// let mut output = Output::new(1024);
   /// let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
   /// assert!(output.write_bytes(peer, Payload::from_static(b"hello")).is_ok());
   ///
@@ -87,6 +90,37 @@ impl Output {
     let len = self.budget - self.remaining;
     self.remaining = self.budget;
     (take(&mut self.parts), len)
+  }
+
+  /// Moves every buffered datagram into `dst` and returns the total byte
+  /// length.
+  ///
+  /// Unlike [`take_bytes`](Self::take_bytes), the internal payload vector is
+  /// drained in place so its capacity is kept for the next step.
+  ///
+  /// # Examples
+  ///
+  /// ```rust
+  /// use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+  ///
+  /// use protocol::{Payload, datagram::Output};
+  ///
+  /// let mut output = Output::new(1024);
+  /// let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+  /// output.write_bytes(peer, Payload::from_static(b"hello")).unwrap();
+  ///
+  /// let mut dst = Vec::new();
+  /// let len = output.take_bytes_into(&mut dst);
+  /// assert_eq!(len, 5);
+  /// assert_eq!(dst.len(), 1);
+  /// ```
+  pub fn take_bytes_into(
+    &mut self, dst: &mut Vec<(SocketAddr, Payload)>,
+  ) -> usize {
+    let len = self.budget - self.remaining;
+    self.remaining = self.budget;
+    dst.append(&mut self.parts);
+    len
   }
 
   pub fn flush(&mut self) {
@@ -117,6 +151,11 @@ impl Output {
     self.effects.take_timer_effect()
   }
 
+  /// Returns `true` when at least one effect has been buffered.
+  pub fn has_effects(&self) -> bool {
+    self.effects.has_effects()
+  }
+
   pub fn take_flush_effect(&mut self) -> bool {
     self.effects.take_flush_effect()
   }
@@ -127,11 +166,5 @@ impl Output {
 
   pub fn take_close_effect(&mut self) -> Option<CloseMode> {
     self.effects.take_close_effect()
-  }
-}
-
-impl Default for Output {
-  fn default() -> Self {
-    Self::new()
   }
 }

@@ -1,5 +1,5 @@
 use std::{
-  io::Result,
+  io::{IoSlice, Result},
   net::{SocketAddr, TcpListener},
   task::{Context, Poll},
 };
@@ -72,6 +72,13 @@ impl StreamTransport for TcpTransport {
 
     Ok(TcpStream::new(stream))
   }
+
+  async fn connect(addr: SocketAddr) -> Result<Self::Stream> {
+    let stream = tokio::net::TcpStream::connect(addr).await?;
+    stream.set_nodelay(true)?;
+
+    Ok(TcpStream::new(stream))
+  }
 }
 
 pub struct TcpStream(tokio::net::TcpStream);
@@ -135,6 +142,10 @@ impl ReadHalf for TcpReadHalf {
     self.0.read(buf).await
   }
 
+  async fn read_buf(&mut self, buf: &mut bytes::BytesMut) -> Result<usize> {
+    self.0.read_buf(buf).await
+  }
+
   async fn peek(&mut self, buf: &mut [u8]) -> Result<usize> {
     self.0.peek(buf).await
   }
@@ -176,6 +187,10 @@ impl WriteHalf for TcpWriteHalf {
 
   fn try_write(&self, buf: &[u8]) -> Result<usize> {
     self.0.try_write(buf)
+  }
+
+  fn try_write_vectored(&self, bufs: &[IoSlice<'_>]) -> Result<usize> {
+    self.0.try_write_vectored(bufs)
   }
 
   async fn flush(&mut self) -> Result<()> {

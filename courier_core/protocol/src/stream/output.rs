@@ -1,4 +1,4 @@
-use std::{mem::take, time::Instant};
+use std::{collections::VecDeque, mem::take, time::Instant};
 
 use bytes::BytesMut;
 
@@ -19,16 +19,19 @@ pub struct Output {
 }
 
 impl Output {
-  pub const DEFAULT_BUDGET: usize = 16 * 1024;
-
-  pub fn new() -> Self {
+  pub fn new(budget: usize) -> Self {
     Self {
       parts: Vec::new(),
       copy_buf: BytesMut::new(),
       effects: EffectBuf::new(),
-      budget: Self::DEFAULT_BUDGET,
-      remaining: Self::DEFAULT_BUDGET,
+      budget,
+      remaining: budget,
     }
+  }
+
+  /// Returns the number of bytes still available in the current step.
+  pub fn remaining(&self) -> usize {
+    self.remaining
   }
 
   pub fn write(&mut self, src: &[u8]) -> usize {
@@ -53,7 +56,7 @@ impl Output {
   /// ```rust
   /// use protocol::{Payload, stream::Output};
   ///
-  /// let mut output = Output::new();
+  /// let mut output = Output::new(1024);
   /// output.write_bytes(Payload::from_static(b"hello")).unwrap();
   /// ```
   pub fn write_bytes(&mut self, bytes: Payload) -> Result<(), Payload> {
@@ -61,14 +64,18 @@ impl Output {
       Err(bytes)
     } else {
       let len = bytes.len();
-      if !self.copy_buf.is_empty() {
-        self.parts.push(Payload::from(self.copy_buf.split().freeze()));
-      }
+      self.flush_copy_buf();
       if !bytes.is_empty() {
         self.parts.push(bytes);
       }
       self.remaining -= len;
       Ok(())
+    }
+  }
+
+  fn flush_copy_buf(&mut self) {
+    if !self.copy_buf.is_empty() {
+      self.parts.push(Payload::from(self.copy_buf.split().freeze()));
     }
   }
 
@@ -79,7 +86,7 @@ impl Output {
   /// ```rust
   /// use protocol::{Payload, stream::Output};
   ///
-  /// let mut output = Output::new();
+  /// let mut output = Output::new(1024);
   /// output.write_bytes(Payload::from_static(b"hello")).unwrap();
   ///
   /// let (parts, len) = output.take_bytes();
@@ -87,16 +94,39 @@ impl Output {
   /// assert_eq!(parts.iter().map(|part| part.len()).sum::<usize>(), 5);
   /// ```
   pub fn take_bytes(&mut self) -> (Vec<Payload>, usize) {
-    if self.copy_buf.is_empty() {
-      let len = self.budget - self.remaining;
-      self.remaining = self.budget;
-      (take(&mut self.parts), len)
-    } else {
-      self.parts.push(Payload::from(self.copy_buf.split().freeze()));
-      let len = self.budget - self.remaining;
-      self.remaining = self.budget;
-      (take(&mut self.parts), len)
-    }
+    self.flush_copy_buf();
+    let len = self.budget - self.remaining;
+    self.remaining = self.budget;
+    (take(&mut self.parts), len)
+  }
+
+  /// Moves every buffered payload into `dst` and returns the total byte
+  /// length.
+  ///
+  /// Unlike [`take_bytes`](Self::take_bytes), the internal payload vector is
+  /// drained in place so its capacity is kept for the next step.
+  ///
+  /// # Examples
+  ///
+  /// ```rust
+  /// use std::collections::VecDeque;
+  ///
+  /// use protocol::{Payload, stream::Output};
+  ///
+  /// let mut output = Output::new(1024);
+  /// output.write_bytes(Payload::from_static(b"hello")).unwrap();
+  ///
+  /// let mut dst = VecDeque::new();
+  /// let len = output.take_bytes_into(&mut dst);
+  /// assert_eq!(len, 5);
+  /// assert_eq!(dst.len(), 1);
+  /// ```
+  pub fn take_bytes_into(&mut self, dst: &mut VecDeque<Payload>) -> usize {
+    self.flush_copy_buf();
+    let len = self.budget - self.remaining;
+    self.remaining = self.budget;
+    dst.extend(self.parts.drain(..));
+    len
   }
 
   pub fn flush(&mut self) {
@@ -127,6 +157,11 @@ impl Output {
     self.effects.take_timer_effect()
   }
 
+  /// Returns `true` when at least one effect has been buffered.
+  pub fn has_effects(&self) -> bool {
+    self.effects.has_effects()
+  }
+
   pub fn take_flush_effect(&mut self) -> bool {
     self.effects.take_flush_effect()
   }
@@ -140,20 +175,16 @@ impl Output {
   }
 }
 
-impl Default for Output {
-  fn default() -> Self {
-    Self::new()
-  }
-}
-
 #[cfg(test)]
 mod tests {
+  use std::collections::VecDeque;
+
   use super::Output;
   use crate::Payload;
 
   #[test]
   fn write_bytes_never_emits_empty_payloads() {
-    let mut output = Output::new();
+    let mut output = Output::new(1024);
     output.write_bytes(Payload::from_static(b"hello")).unwrap();
 
     let (parts, len) = output.take_bytes();
@@ -163,7 +194,7 @@ mod tests {
 
   #[test]
   fn write_bytes_still_flushes_bytes_from_write() {
-    let mut output = Output::new();
+    let mut output = Output::new(1024);
     output.write(b"abc");
     output.write_bytes(Payload::from_static(b"def")).unwrap();
 
@@ -172,6 +203,42 @@ mod tests {
     assert_eq!(
       parts.iter().flat_map(|part| part.iter().copied()).collect::<Vec<_>>(),
       b"abcdef"
+    );
+  }
+
+  #[test]
+  fn take_bytes_into_reuses_parts_capacity() {
+    let mut output = Output::new(1024);
+    output.write_bytes(Payload::from_static(b"hello")).unwrap();
+
+    let capacity = output.parts.capacity();
+    assert!(capacity > 0);
+
+    let mut dst = VecDeque::new();
+    let len = output.take_bytes_into(&mut dst);
+    assert_eq!(len, 5);
+    assert_eq!(output.parts.capacity(), capacity);
+    assert_eq!(dst.len(), 1);
+
+    dst.clear();
+    output.write_bytes(Payload::from_static(b"world")).unwrap();
+    assert_eq!(output.parts.capacity(), capacity);
+    let len = output.take_bytes_into(&mut dst);
+    assert_eq!(len, 5);
+    assert_eq!(&dst[0][..], b"world");
+  }
+
+  #[test]
+  fn take_bytes_into_flushes_copy_buf() {
+    let mut output = Output::new(1024);
+    output.write(b"abc");
+
+    let mut dst = VecDeque::new();
+    let len = output.take_bytes_into(&mut dst);
+    assert_eq!(len, 3);
+    assert_eq!(
+      dst.iter().flat_map(|part| part.iter().copied()).collect::<Vec<_>>(),
+      b"abc"
     );
   }
 }

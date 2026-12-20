@@ -27,6 +27,11 @@ pub trait StreamTransport: Transport {
     + 'static;
 
   fn accept(&self) -> impl Future<Output = Result<Self::Stream>> + Send;
+
+  /// Actively connects to `addr` and returns the resulting stream.
+  fn connect(
+    addr: SocketAddr,
+  ) -> impl Future<Output = Result<Self::Stream>> + Send;
 }
 
 pub trait DatagramTransport: Transport {

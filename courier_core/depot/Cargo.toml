@@ -23,7 +23,16 @@ host_abi = { path = "../host_abi" }
 
 [dev-dependencies]
 tokio-test = "0.4.5"
+pprof = { version = "0.14", features = ["flamegraph"] }
 
 [[bench]]
 name = "timer_set"
+harness = false
+
+[[bench]]
+name = "poll_overhead"
+harness = false
+
+[[bench]]
+name = "datagram_overhead"
 harness = false
