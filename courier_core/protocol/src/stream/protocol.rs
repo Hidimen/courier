@@ -11,7 +11,7 @@ pub trait StreamProtocol: Protocol {
   /// The stream driver uses this as the initial read buffer capacity and as
   /// the amount reserved whenever the buffer runs low. Must be greater than
   /// zero.
-  const INPUT_SIZE: usize;
+  const INPUT_SIZE: usize = 16 * 1024;
 
   /// Maximum number of bytes the protocol may write in one step.
   ///
@@ -20,7 +20,7 @@ pub trait StreamProtocol: Protocol {
   /// from [`Self::poll`] on the next opportunity.
   ///
   /// [`Output`]: crate::stream::Output
-  const OUTPUT_SIZE: usize;
+  const OUTPUT_SIZE: usize = 64 * 1024;
 
   fn step(
     &mut self, ctx: &mut Context<'_, Self::Command>,
