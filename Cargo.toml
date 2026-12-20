@@ -27,7 +27,7 @@ crossbeam-channel = "0.5.15"
 anyhow = "1.0.104"
 bytes = "1.11.1"
 chrono = "0.4.45"
-marquage = { git = "https://github.com/Hidimen/marquage", rev = "e142b0a2d4862829dfb315ab563be15476d40c89" }
+marquage = "0.1.2"
 
 syn = "3.0.3"
 proc-macro2 = "1.0.107"

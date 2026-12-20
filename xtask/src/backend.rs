@@ -22,11 +22,10 @@ const COURIER_PACKAGE: &str = "waybill";
 ///
 /// `with_all` takes every discovered module; otherwise `names` picks the
 /// modules to register, and an empty `names` registers none. The workspace
-/// member block is refreshed from every discovered module first, so optional
-/// `abi` / `plugin_api` subcrates are picked up without requiring each builtin
-/// to ship them. The artifacts are reset before generation, so a selection can
-/// never leave a stale registry behind — [`register::generate_files`] alone
-/// skips empty selections.
+/// member block is refreshed from every discovered module, so optional `abi` /
+/// `plugin_api` subcrates are picked up without requiring each builtin to ship
+/// them. The artifacts are regenerated from the selection, so a selection can
+/// never leave a stale registry behind.
 ///
 /// # Errors
 ///
@@ -38,7 +37,6 @@ pub fn generate_selection(
   let all = register::list_all_modules(root)?;
   let modules =
     if with_all { all.clone() } else { register::select_modules(&all, names)? };
-  register::clean_files(root)?;
   register::sync_workspace_members(root, &all)?;
   register::generate_files(root, &modules)
 }

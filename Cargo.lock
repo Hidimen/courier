@@ -1965,8 +1965,9 @@ dependencies = [
 
 [[package]]
 name = "marquage"
-version = "0.1.1"
-source = "git+https://github.com/Hidimen/marquage?rev=e142b0a2d4862829dfb315ab563be15476d40c89#e142b0a2d4862829dfb315ab563be15476d40c89"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df0451088cccf674cf303d72264bfb1ae903f7d4e066db0ece48ec89cebe2975"
 dependencies = [
  "indexmap",
  "marquage_derive",
@@ -1975,8 +1976,9 @@ dependencies = [
 
 [[package]]
 name = "marquage_derive"
-version = "0.1.1"
-source = "git+https://github.com/Hidimen/marquage?rev=e142b0a2d4862829dfb315ab563be15476d40c89#e142b0a2d4862829dfb315ab563be15476d40c89"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c3a48a0b7ab7514c1b7b7dbdc0ba58a51ce10996c811a9b40d36fd1aedaf813"
 dependencies = [
  "convert_case",
  "proc-macro2",
@@ -1986,8 +1988,9 @@ dependencies = [
 
 [[package]]
 name = "marquage_lib"
-version = "0.1.1"
-source = "git+https://github.com/Hidimen/marquage?rev=e142b0a2d4862829dfb315ab563be15476d40c89#e142b0a2d4862829dfb315ab563be15476d40c89"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4d9771e127ddb493fdcb6361a9698fd8180db3404f96d3071c413757fe0c2886"
 dependencies = [
  "indexmap",
  "marquage_derive",

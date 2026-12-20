@@ -1,2 +1,5 @@
 [alias]
 xtask = "run -p xtask -q --"
+xbuild = "run -p xtask -q -- build"
+xgenerate = "run -p xtask -q -- generate --with-all-modules"
+build-no-clean = "run -p xtask -q -- build --with-all-modules --keep"

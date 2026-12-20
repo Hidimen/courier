@@ -193,8 +193,8 @@ pub fn select_modules(
 /// composition root. The `[features]` section of the manifest is never
 /// touched.
 ///
-/// Passing an empty `modules` slice is a no-op: use [`clean_files`] to reset
-/// the artifacts to their empty state.
+/// Passing an empty `modules` slice writes empty blocks, clearing any
+/// previously generated selection.
 ///
 /// # Errors
 ///
@@ -202,10 +202,6 @@ pub fn select_modules(
 pub fn generate_files(
   root: &Path, modules: &[BuiltinModule],
 ) -> anyhow::Result<()> {
-  if modules.is_empty() {
-    return Ok(());
-  }
-
   let paths = generated_paths(root);
 
   let waybill_manifest = fs::read_to_string(&paths.waybill_manifest)?;
