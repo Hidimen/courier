@@ -22,7 +22,8 @@ pub fn handle(args: VersionArgs) -> anyhow::Result<()> {
   if args.show_builtins {
     println!();
     println!("All registered builtin modules:");
-    for module in crate::builtin::registry().iter() {
+    let mut config = depot::Config::default();
+    for module in crate::builtin::registry(&mut config).iter() {
       println!("{module}");
     }
   }

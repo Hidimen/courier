@@ -5,9 +5,12 @@ use std::{
 
 use depot::{DatagramProvider, Depot, provider::StreamProvider};
 use extension::builtin::{Module, Registry};
+use logger::trace;
 use network::transport::{tcp::TcpTransport, udp::UdpTransport};
 use protocol::{Payload, Protocol, datagram, stream};
 use thiserror::Error;
+
+pub mod config;
 
 /// Suffix appended to every echo response.
 fn suffix() -> &'static Mutex<String> {
@@ -19,19 +22,6 @@ fn suffix() -> &'static Mutex<String> {
 fn append_suffix(response: &mut Vec<u8>) {
   if let Ok(suffix) = suffix().lock() {
     response.extend_from_slice(suffix.as_bytes());
-  }
-}
-
-fn initialize(config: &marquage::data::Value) {
-  let configured = config
-    .as_object_ref()
-    .and_then(|object| object.get("suffix"))
-    .and_then(|value| value.as_string_ref())
-    .cloned()
-    .unwrap_or_default();
-
-  if let Ok(mut suffix) = suffix().lock() {
-    *suffix = configured;
   }
 }
 
@@ -153,15 +143,21 @@ impl DatagramProvider for EchoProvider {
 /// The TCP echo builtin module.
 pub struct Echo;
 
+/// Registers the echo builtin module.
+pub fn builtin_module_entry(
+  registry: &mut Registry<Depot>, config: config::Config,
+) {
+  if let Ok(mut suffix) = suffix().lock() {
+    *suffix = config.suffix;
+    trace!("Config recv: {}", suffix);
+  }
 
-pub fn builtin_module_entry(registry: &mut Registry<Depot>) {
   registry.register(
     Module::new(
       env!("CARGO_PKG_NAME"),
       env!("CARGO_PKG_VERSION"),
       env!("CARGO_PKG_DESCRIPTION"),
     )
-    .init(initialize)
     .stream_provider(depot::provider::stream::<EchoProvider>())
     .datagram_provider(depot::provider::datagram::<EchoProvider>()),
   );

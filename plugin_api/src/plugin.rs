@@ -44,13 +44,13 @@ use marquage::Parseable;
 /// assert_eq!(Echo::NAME, "echo");
 /// ```
 pub trait Plugin: Send + 'static {
-  /// The configuration type parsed from the object whose key matches
-  /// [`NAME`](Self::NAME).
+  /// The configuration type parsed from the top-level object whose key
+  /// matches [`NAME`](Self::NAME).
   ///
-  /// Use [`marquage::data::Value`] or [`marquage::Map`] to accept the raw object,
-  /// or a `#[derive(marquage::Parse)]` struct to receive a typed
-  /// configuration. The host supplies an empty object when the main
-  /// configuration has no entry with this plugin's name.
+  /// Use [`marquage::data::Value`] or [`marquage::Map`] to accept the raw
+  /// object, or a `#[derive(marquage::Parse)]` struct to receive the fields
+  /// declared in that object. The host supplies an empty object when the main
+  /// configuration has no top-level object with this plugin's name.
   ///
   /// # Examples
   ///
@@ -84,10 +84,11 @@ pub trait Plugin: Send + 'static {
 
   /// Builds the instance the host keeps until unload.
   ///
-  /// `config` is parsed from the object whose key matches [`NAME`](Self::NAME)
-  /// in the main configuration, or from an empty object when there is none.
-  /// Parsing failure logs an error through the host and aborts plugin
-  /// creation. Runs inside the generated `create` entry point after the host
+  /// `config` is parsed from the top-level object whose key matches
+  /// [`NAME`](Self::NAME) in the main configuration, or from an empty object
+  /// when there is none. Parsing failure logs an error through the host and
+  /// aborts plugin creation. Runs inside the generated `create` entry point
+  /// after the host
   /// installed itself, so calling [`crate::event::on`] here is allowed.
   fn init(config: Self::Config) -> Self;
 

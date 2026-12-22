@@ -17,7 +17,7 @@ pub struct PluginManager {
   modules: Vec<Module>,
   router: Arc<EventRouter>,
   services: Arc<ServiceRegistry>,
-  extensions: Map,
+  config: Map,
   installed: bool,
 }
 
@@ -29,15 +29,15 @@ impl PluginManager {
       modules: Vec::new(),
       router: Arc::new(EventRouter::new()),
       services: Arc::new(ServiceRegistry::new()),
-      extensions: Map::new(),
+      config: Map::new(),
       installed: false,
     }
   }
 
-  /// Sets the configuration objects keyed by extension name.
+  /// Sets the root configuration object passed to every plugin.
   ///
-  /// Each plugin receives the object whose key matches its reported name when
-  /// it is created.
+  /// Each plugin receives the top-level object whose key matches its reported
+  /// name when it is created.
   ///
   /// # Examples
   ///
@@ -46,11 +46,11 @@ impl PluginManager {
   /// use marquage::Map;
   ///
   /// let manager =
-  ///   PluginManager::new("plugins".into()).with_extensions(Map::new());
+  ///   PluginManager::new("plugins".into()).with_config(Map::new());
   /// # let _ = manager;
   /// ```
-  pub fn with_extensions(mut self, extensions: Map) -> Self {
-    self.extensions = extensions;
+  pub fn with_config(mut self, config: Map) -> Self {
+    self.config = config;
     self
   }
 
@@ -97,7 +97,7 @@ impl PluginManager {
           &path,
           &self.router,
           &self.services,
-          &self.extensions,
+          &self.config,
         ) {
           Ok(module) => {
             if self.modules.iter().any(|loaded| loaded.name == module.name) {

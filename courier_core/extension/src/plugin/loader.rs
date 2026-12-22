@@ -12,7 +12,7 @@ use libloading::Library;
 use marquage::{
   Map,
   data::Value,
-  generate::{Generator, generators::CompactGenerator},
+  generate::{CompactGenerator, Generator},
 };
 
 use crate::{
@@ -40,13 +40,13 @@ pub(crate) fn guarded<T>(call: impl FnOnce() -> T, on_panic: T) -> T {
 ///
 /// The library is validated before anything is called: the entry point must
 /// exist, the vtable must match the ABI version and the declaration signature,
-/// and the mandatory callbacks must be present. The plugin receives the object
-/// in `extensions` whose key matches its reported name, or an empty object
-/// when there is none. A plugin that fails its load hook is destroyed before
-/// the error is returned, so no instance is leaked.
+/// and the mandatory callbacks must be present. The plugin receives the
+/// top-level configuration object whose key matches its reported name, or an
+/// empty object when there is none. A plugin that fails its load hook is
+/// destroyed before the error is returned, so no instance is leaked.
 pub fn load_plugin_module(
   path: &Path, router: &Arc<EventRouter>, services: &Arc<ServiceRegistry>,
-  extensions: &Map,
+  config: &Map,
 ) -> Result<Module, LoadError> {
   let library = unsafe { Library::new(path) }?;
 
@@ -101,7 +101,7 @@ pub fn load_plugin_module(
 
   let state = PluginHostState::new(&name, Arc::clone(services));
   let host = Box::new(state.host_service());
-  let encoded = encode_config(&name, extensions)?;
+  let encoded = encode_config(&name, config)?;
 
   // SAFETY: `create` takes the host handle, which outlives the instance
   // because the module owns both boxes, and a borrowed view over `encoded`
@@ -151,8 +151,8 @@ pub fn load_plugin_module(
   })
 }
 
-fn encode_config(name: &str, extensions: &Map) -> Result<String, LoadError> {
-  let config = match extensions.get(name) {
+fn encode_config(name: &str, config: &Map) -> Result<String, LoadError> {
+  let config = match config.get(name) {
     Some(Value::Object(config)) => config.clone(),
     Some(_) => {
       return Err(LoadError::InvalidConfiguration { name: name.to_string() });
@@ -165,11 +165,13 @@ fn encode_config(name: &str, extensions: &Map) -> Result<String, LoadError> {
 
 #[cfg(test)]
 mod tests {
+  use marquage::data::Value;
+
   use super::*;
 
   #[test]
   fn configuration_objects_are_encoded_for_plugins() {
-    let extensions = Map::from_iter([(
+    let config = Map::from_iter([(
       "echo".to_string(),
       Value::Object(Map::from_iter([
         (
@@ -184,7 +186,7 @@ mod tests {
     )]);
 
     let encoded =
-      encode_config("echo", &extensions).expect("configuration is an object");
+      encode_config("echo", &config).expect("configuration is an object");
     let decoded: Value = marquage::from_str(&encoded)
       .expect("the encoded configuration parses back");
 
@@ -215,13 +217,13 @@ mod tests {
 
   #[test]
   fn non_object_configuration_is_rejected() {
-    let extensions = Map::from_iter([(
+    let config = Map::from_iter([(
       "echo".to_string(),
       Value::RawString("loud".to_string()),
     )]);
 
     assert!(matches!(
-      encode_config("echo", &extensions),
+      encode_config("echo", &config),
       Err(LoadError::InvalidConfiguration { name }) if name == "echo"
     ));
   }

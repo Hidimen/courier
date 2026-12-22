@@ -143,7 +143,8 @@ fn run(config: Config) -> anyhow::Result<()> {
     .context("Unable to build Tokio runtime")?;
 
   runtime.block_on(async move {
-    let result = run_instance(&config, start).await;
+    let mut config = config;
+    let result = run_instance(&mut config, start).await;
 
     // The event bus comes first: its listeners may still log, and those
     // records are only written once the logger is flushed below.
@@ -160,7 +161,9 @@ fn run(config: Config) -> anyhow::Result<()> {
 
 /// Builds the instance described by `config` and drives it until every
 /// capability has drained.
-async fn run_instance(config: &Config, timer: Instant) -> anyhow::Result<()> {
+async fn run_instance(
+  config: &mut Config, timer: Instant,
+) -> anyhow::Result<()> {
   println!(
     r#"
                                 _               
@@ -176,7 +179,7 @@ An extensible, light-weight network server software.
   install_logger(&config.logger)?;
   event::Dispatcher::new(config.event.capacity).install();
 
-  let registry = crate::builtin::registry();
+  let registry = crate::builtin::registry(config);
   let name = config.provider.as_deref().context("No builtin selected")?;
   let module =
     registry.get(name).with_context(|| format!("Unknown builtin `{name}`"))?;
@@ -274,7 +277,6 @@ fn build_depot(
   }
 
   let mut depot = Depot::new(PathBuf::from(&config.root), config)?;
-  module.initialize(config.extension(module.name()));
   module.install_services(&depot.services());
 
   match config.kind {

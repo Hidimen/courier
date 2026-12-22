@@ -1,0 +1,23 @@
+[package]
+name = "http"
+description = "HTTP 1.1 builtin"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+
+[lib]
+doc = false
+
+[dependencies]
+thiserror = "2.0.18"
+httparse = "1.10.1"
+bytes = "1.12.2"
+
+extension = { path = "../../courier_core/extension" }
+depot = { path = "../../courier_core/depot" }
+network = { path = "../../courier_core/network" }
+logger = { path = "../../courier_core/logger" }
+protocol = { path = "../../courier_core/protocol" }
+event = { path = "../../courier_core/event" }
+marquage = "0.1.2"

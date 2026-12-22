@@ -5,12 +5,12 @@
 
 mod modules;
 
-use depot::Depot;
+use depot::{Config, Depot};
 use extension::builtin::Registry;
 
 /// Builds the registry of every builtin module compiled into this binary.
-pub(crate) fn registry() -> Registry<Depot> {
+pub(crate) fn registry(config: &mut Config) -> Registry<Depot> {
   let mut registry = Registry::new();
-  modules::register_all(&mut registry);
+  modules::register_all(&mut registry, config);
   registry
 }

@@ -62,8 +62,12 @@ impl Depot {
       }
     });
 
+    let root_config = marquage::Generable::generate_ref(config)
+      .as_object_ref()
+      .cloned()
+      .unwrap_or_default();
     let plugin_manager =
-      PluginManager::new(plugin_dir).with_extensions(config.extensions.clone());
+      PluginManager::new(plugin_dir).with_config(root_config);
 
     if let Err(failure) = plugin_manager.services().register(Box::new(
       MetricsRegistration::new(MetricsService::new(monitor.clone())),
