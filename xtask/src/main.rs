@@ -20,7 +20,6 @@
 //! `--keep` is passed.
 
 mod backend;
-mod checker;
 mod cli;
 mod commands;
 mod define;
