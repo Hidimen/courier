@@ -1,29 +1,10 @@
-use std::{
-  net::SocketAddr,
-  sync::{Mutex, OnceLock},
-};
+use std::net::SocketAddr;
 
 use depot::{DatagramProvider, Depot, provider::StreamProvider};
 use extension::builtin::{Module, Registry};
-use logger::trace;
 use network::transport::{tcp::TcpTransport, udp::UdpTransport};
 use protocol::{Payload, Protocol, datagram, stream};
 use thiserror::Error;
-
-pub mod config;
-
-/// Suffix appended to every echo response.
-fn suffix() -> &'static Mutex<String> {
-  static SUFFIX: OnceLock<Mutex<String>> = OnceLock::new();
-
-  SUFFIX.get_or_init(|| Mutex::new(String::new()))
-}
-
-fn append_suffix(response: &mut Vec<u8>) {
-  if let Ok(suffix) = suffix().lock() {
-    response.extend_from_slice(suffix.as_bytes());
-  }
-}
 
 /// Error type for the echo protocol.
 #[derive(Error, Debug)]
@@ -61,8 +42,7 @@ impl stream::StreamProtocol for EchoStreamProtocol {
         Ok(())
       },
       stream::Input::Data(bytes) => {
-        let mut response = bytes.to_vec();
-        append_suffix(&mut response);
+        let response = bytes.to_vec();
 
         if let Err(payload) = ctx.write_bytes(Payload::from(response)) {
           self.buf.push(payload);
@@ -101,8 +81,7 @@ impl datagram::DatagramProtocol for EchoDatagramProtocol {
       datagram::Input::Opened => Ok(()),
       datagram::Input::Closed(_) => Ok(()),
       datagram::Input::Message { peer, payload } => {
-        let mut response = payload.to_vec();
-        append_suffix(&mut response);
+        let response = payload.to_vec();
 
         if let Err(payload) = ctx.write_bytes(peer, Payload::from(response)) {
           self.buf.push(payload);
@@ -144,14 +123,7 @@ impl DatagramProvider for EchoProvider {
 pub struct Echo;
 
 /// Registers the echo builtin module.
-pub fn builtin_module_entry(
-  registry: &mut Registry<Depot>, config: config::Config,
-) {
-  if let Ok(mut suffix) = suffix().lock() {
-    *suffix = config.suffix;
-    trace!("Config recv: {}", suffix);
-  }
-
+pub fn builtin_module_entry(registry: &mut Registry<Depot>, _: ()) {
   registry.register(
     Module::new(
       env!("CARGO_PKG_NAME"),
