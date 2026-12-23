@@ -1,6 +1,8 @@
 pub mod config;
 pub mod error;
 mod proto;
+pub mod request;
+pub mod response;
 
 pub use proto::HttpProtocol;
 

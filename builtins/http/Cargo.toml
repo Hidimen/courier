@@ -13,6 +13,7 @@ doc = false
 thiserror = "2.0.18"
 httparse = "1.10.1"
 bytes = "1.12.2"
+http_base = { version = "1.6.0", package = "http" }
 
 extension = { path = "../../courier_core/extension" }
 depot = { path = "../../courier_core/depot" }

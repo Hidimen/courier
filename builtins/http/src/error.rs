@@ -12,7 +12,7 @@ pub enum HttpError {
   /// The `Content-Length` header is not a valid number.
   #[error("invalid Content-Length header")]
   InvalidContentLength,
-  /// A `Transfer-Encoding` other than the unsupported default was received.
+  /// A `Transfer-Encoding` header was received, which is not supported yet.
   #[error("unsupported Transfer-Encoding header")]
   UnsupportedTransferEncoding,
 }
