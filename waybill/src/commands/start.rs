@@ -286,7 +286,7 @@ fn build_depot(
           let parsed = addr
             .parse::<SocketAddr>()
             .with_context(|| format!("Invalid socket address {}", addr))?;
-          (pvd.install)(&mut depot, parsed)?;
+          pvd.install(&mut depot, parsed)?;
         }
       } else {
         anyhow::bail!(
@@ -301,7 +301,7 @@ fn build_depot(
           let parsed = addr
             .parse::<SocketAddr>()
             .with_context(|| format!("Invalid socket address {}", addr))?;
-          (pvd.install)(&mut depot, parsed)?;
+          pvd.install(&mut depot, parsed)?;
         }
       } else {
         anyhow::bail!(

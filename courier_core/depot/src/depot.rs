@@ -96,9 +96,52 @@ impl Depot {
     self.plugin_manager.services()
   }
 
-  pub fn run_stream<Pvd: StreamProvider>(
-    &mut self, addr: SocketAddr,
-  ) -> io::Result<()> {
+  /// Runs a stream provider on `addr`.
+  ///
+  /// The provider's protocol factory is called for every accepted connection,
+  /// so the provider can capture configuration shared by those connections.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error when the transport cannot bind `addr`.
+  ///
+  /// # Examples
+  ///
+  /// ```no_run
+  /// use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+  ///
+  /// use depot::{Config, Depot, StreamProvider};
+  /// # use network::transport::tcp::TcpTransport;
+  /// # use protocol::{Protocol, stream::StreamProtocol};
+  /// # struct Demo;
+  /// # impl Protocol for Demo {
+  /// #   type Command = ();
+  /// #   type Error = std::io::Error;
+  /// #   const NAME: &'static str = "demo";
+  /// # }
+  /// # impl StreamProtocol for Demo {
+  /// #   fn step(
+  /// #     &mut self, _: &mut protocol::stream::Context<'_, ()>,
+  /// #     _: protocol::stream::Input<()>,
+  /// #   ) -> Result<(), Self::Error> { Ok(()) }
+  /// # }
+  /// # struct DemoProvider;
+  /// # impl StreamProvider for DemoProvider {
+  /// #   type Transport = TcpTransport;
+  /// #   type Protocol = Demo;
+  /// #   fn protocol(&self) -> Self::Protocol { Demo }
+  /// # }
+  /// let mut depot =
+  ///   Depot::new("./".into(), &Config::default()).expect("depot");
+  /// let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+  /// depot.run_stream(addr, DemoProvider).expect("bind");
+  /// ```
+  pub fn run_stream<Pvd>(
+    &mut self, addr: SocketAddr, provider: Pvd,
+  ) -> io::Result<()>
+  where
+    Pvd: StreamProvider + Send + 'static,
+  {
     self.build_info.transport = Pvd::Transport::NAME;
     self.build_info.protocol = <Pvd::Protocol as Protocol>::NAME;
 
@@ -116,7 +159,7 @@ impl Depot {
 
         match res {
           Ok(stream) => {
-            let protocol = Pvd::protocol();
+            let protocol = provider.protocol();
             let child = shutdown_handle_child.child();
             let connection_count_cloned = connection_count.clone();
 
@@ -159,17 +202,26 @@ impl Depot {
     Ok(())
   }
 
-  pub fn run_datagram<Pvd: DatagramProvider>(
-    &mut self, addr: SocketAddr,
-  ) -> io::Result<()> {
+  /// Runs a datagram provider on `addr`.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error when the transport cannot bind `addr`.
+  pub fn run_datagram<Pvd>(
+    &mut self, addr: SocketAddr, provider: Pvd,
+  ) -> io::Result<()>
+  where
+    Pvd: DatagramProvider,
+  {
     self.build_info.transport = Pvd::Transport::NAME;
     self.build_info.protocol = <Pvd::Protocol as Protocol>::NAME;
 
     let transport = <Pvd::Transport as Transport>::bind(addr)?;
     let shutdown_handle_child = self.child_handle();
+    let protocol = provider.protocol();
 
     self.handles.spawn(async move {
-      drive_datagram(Pvd::protocol(), shutdown_handle_child, transport).await;
+      drive_datagram(protocol, shutdown_handle_child, transport).await;
     });
 
     Ok(())

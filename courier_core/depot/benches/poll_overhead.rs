@@ -94,7 +94,7 @@ impl StreamProvider for BenchProvider {
   type Transport = TcpTransport;
   type Protocol = BenchEcho;
 
-  fn protocol() -> Self::Protocol {
+  fn protocol(&self) -> Self::Protocol {
     BenchEcho
   }
 }
@@ -161,7 +161,7 @@ impl StreamProvider for BenchStreamProvider {
   type Transport = TcpTransport;
   type Protocol = BenchStream;
 
-  fn protocol() -> Self::Protocol {
+  fn protocol(&self) -> Self::Protocol {
     BenchStream::default()
   }
 }
@@ -211,7 +211,7 @@ impl StreamProvider for BenchMultiPartProvider {
   type Transport = TcpTransport;
   type Protocol = BenchMultiPart;
 
-  fn protocol() -> Self::Protocol {
+  fn protocol(&self) -> Self::Protocol {
     BenchMultiPart
   }
 }
@@ -233,14 +233,14 @@ enum ServerKind {
   MultiPart,
 }
 
-async fn run_depot<P: StreamProvider>(
+async fn run_depot<P: StreamProvider + Send + 'static>(
   addr: SocketAddr, ready_tx: mpsc::Sender<()>,
-  stop_rx: tokio::sync::oneshot::Receiver<()>,
+  stop_rx: tokio::sync::oneshot::Receiver<()>, provider: P,
 ) {
   let mut config = Config::default();
   config.metrics.enabled = false;
   let mut depot = Depot::new(PathBuf::from("./"), &config).expect("depot");
-  depot.run_stream::<P>(addr).expect("bind framework server");
+  depot.run_stream(addr, provider).expect("bind framework server");
   ready_tx.send(()).expect("signal framework server ready");
 
   let _ = stop_rx.await;
@@ -304,14 +304,31 @@ impl Server {
               }
             },
             ServerKind::Framework => {
-              run_depot::<BenchProvider>(addr, ready_tx, stop_rx).await;
+              run_depot::<BenchProvider>(
+                addr,
+                ready_tx,
+                stop_rx,
+                BenchProvider,
+              )
+              .await;
             },
             ServerKind::Streaming => {
-              run_depot::<BenchStreamProvider>(addr, ready_tx, stop_rx).await;
+              run_depot::<BenchStreamProvider>(
+                addr,
+                ready_tx,
+                stop_rx,
+                BenchStreamProvider,
+              )
+              .await;
             },
             ServerKind::MultiPart => {
-              run_depot::<BenchMultiPartProvider>(addr, ready_tx, stop_rx)
-                .await;
+              run_depot::<BenchMultiPartProvider>(
+                addr,
+                ready_tx,
+                stop_rx,
+                BenchMultiPartProvider,
+              )
+              .await;
             },
             ServerKind::RawMultiPart => {
               let listener = TokioTcpListener::bind(addr)

@@ -2,11 +2,12 @@
 //! [`Depot`].
 //!
 //! A builtin module declares the transport and protocol it serves by
-//! implementing [`StreamProvider`] or [`DatagramProvider`]. The capability
-//! abstraction itself lives in `extension`; this module is the bridge that
+//! implementing [`StreamProvider`] or [`DatagramProvider`]. A provider value
+//! carries any configuration needed to construct protocols; the capability
+//! abstraction itself lives in `extension`, and this module is the bridge that
 //! fixes its runtime type to [`Depot`].
 
-use std::{io, net::SocketAddr};
+use std::net::SocketAddr;
 
 use extension::builtin::capability::*;
 use network::transport::{DatagramTransport, StreamTransport};
@@ -41,7 +42,7 @@ use crate::Depot;
 ///   type Transport = TcpTransport;
 ///   type Protocol = Demo;
 ///
-///   fn protocol() -> Self::Protocol {
+///   fn protocol(&self) -> Self::Protocol {
 ///     Demo
 ///   }
 /// }
@@ -53,7 +54,8 @@ pub trait StreamProvider: Sized {
   /// The protocol, which must run over [`Self::Transport`].
   type Protocol: Protocol + StreamProtocol;
 
-  fn protocol() -> Self::Protocol;
+  /// Creates a protocol instance for one connection.
+  fn protocol(&self) -> Self::Protocol;
 }
 
 /// The transport and protocol a datagram builtin module provides.
@@ -83,7 +85,7 @@ pub trait StreamProvider: Sized {
 ///   type Transport = UdpTransport;
 ///   type Protocol = Demo;
 ///
-///   fn protocol() -> Self::Protocol {
+///   fn protocol(&self) -> Self::Protocol {
 ///     Demo
 ///   }
 /// }
@@ -95,7 +97,8 @@ pub trait DatagramProvider: Sized {
   /// The protocol, which must run over [`Self::Transport`].
   type Protocol: Protocol + DatagramProtocol;
 
-  fn protocol() -> Self::Protocol;
+  /// Creates the protocol instance served by this provider.
+  fn protocol(&self) -> Self::Protocol;
 }
 
 /// Creates a stream provider capability served by [`Depot`].
@@ -120,25 +123,25 @@ pub trait DatagramProvider: Sized {
 /// #     _: protocol::stream::Input<()>,
 /// #   ) -> Result<(), Self::Error> { Ok(()) }
 /// # }
+/// #[derive(Clone)]
 /// # struct DemoProvider;
 /// # impl depot::StreamProvider for DemoProvider {
 /// #   type Transport = TcpTransport;
 /// #   type Protocol = Demo;
-/// #   
-/// #   fn protocol() -> Self::Protocol {
+/// #
+/// #   fn protocol(&self) -> Self::Protocol {
 /// #     Demo
 /// #   }
 /// # }
-/// let capability = provider::stream::<DemoProvider>();
+/// let capability = provider::stream(DemoProvider);
 /// ```
-pub fn stream<P: StreamProvider>() -> Provider<Depot> {
-  fn install<P: StreamProvider>(
-    depot: &mut Depot, address: SocketAddr,
-  ) -> io::Result<()> {
-    depot.run_stream::<P>(address)
-  }
-
-  Provider::new(install::<P>)
+pub fn stream<P>(provider: P) -> Provider<Depot>
+where
+  P: StreamProvider + Clone + Send + Sync + 'static,
+{
+  Provider::new(move |depot: &mut Depot, address: SocketAddr| {
+    depot.run_stream(address, provider.clone())
+  })
 }
 
 /// Creates a datagram provider capability served by [`Depot`].
@@ -162,23 +165,23 @@ pub fn stream<P: StreamProvider>() -> Provider<Depot> {
 /// #     &mut self, _: &mut Context<'_, ()>, _: Input<()>,
 /// #   ) -> Result<(), Self::Error> { Ok(()) }
 /// # }
+/// #[derive(Clone)]
 /// # struct DemoProvider;
 /// # impl depot::DatagramProvider for DemoProvider {
 /// #   type Transport = UdpTransport;
 /// #   type Protocol = Demo;
-/// #   
-/// #   fn protocol() -> Self::Protocol {
+/// #
+/// #   fn protocol(&self) -> Self::Protocol {
 /// #     Demo
 /// #   }
 /// # }
-/// let capability = provider::datagram::<DemoProvider>();
+/// let capability = provider::datagram(DemoProvider);
 /// ```
-pub fn datagram<P: DatagramProvider>() -> Provider<Depot> {
-  fn install<P: DatagramProvider>(
-    depot: &mut Depot, address: SocketAddr,
-  ) -> io::Result<()> {
-    depot.run_datagram::<P>(address)
-  }
-
-  Provider::new(install::<P>)
+pub fn datagram<P>(provider: P) -> Provider<Depot>
+where
+  P: DatagramProvider + Clone + Send + Sync + 'static,
+{
+  Provider::new(move |depot: &mut Depot, address: SocketAddr| {
+    depot.run_datagram(address, provider.clone())
+  })
 }

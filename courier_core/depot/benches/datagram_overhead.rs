@@ -70,7 +70,7 @@ impl DatagramProvider for BenchDatagramProvider {
   type Transport = UdpTransport;
   type Protocol = BenchDatagram;
 
-  fn protocol() -> Self::Protocol {
+  fn protocol(&self) -> Self::Protocol {
     BenchDatagram
   }
 }
@@ -143,7 +143,7 @@ impl DatagramProvider for BenchHeavyProvider {
   type Transport = UdpTransport;
   type Protocol = BenchHeavy;
 
-  fn protocol() -> Self::Protocol {
+  fn protocol(&self) -> Self::Protocol {
     BenchHeavy::new()
   }
 }
@@ -162,12 +162,12 @@ enum ServerKind {
 
 async fn run_depot<P: DatagramProvider>(
   addr: SocketAddr, ready_tx: mpsc::Sender<()>,
-  stop_rx: tokio::sync::oneshot::Receiver<()>,
+  stop_rx: tokio::sync::oneshot::Receiver<()>, provider: P,
 ) {
   let mut config = Config::default();
   config.metrics.enabled = false;
   let mut depot = Depot::new(PathBuf::from("./"), &config).expect("depot");
-  depot.run_datagram::<P>(addr).expect("bind framework datagram server");
+  depot.run_datagram(addr, provider).expect("bind framework datagram server");
   ready_tx.send(()).expect("signal framework server ready");
 
   let _ = stop_rx.await;
@@ -251,10 +251,22 @@ impl Server {
               }
             },
             ServerKind::Framework => {
-              run_depot::<BenchDatagramProvider>(addr, ready_tx, stop_rx).await;
+              run_depot::<BenchDatagramProvider>(
+                addr,
+                ready_tx,
+                stop_rx,
+                BenchDatagramProvider,
+              )
+              .await;
             },
             ServerKind::Heavy => {
-              run_depot::<BenchHeavyProvider>(addr, ready_tx, stop_rx).await;
+              run_depot::<BenchHeavyProvider>(
+                addr,
+                ready_tx,
+                stop_rx,
+                BenchHeavyProvider,
+              )
+              .await;
             },
           }
         });

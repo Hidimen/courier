@@ -1,11 +1,12 @@
 use std::{
   collections::VecDeque,
   ops::Range,
+  sync::Arc,
   task::{Poll, Waker},
 };
 
 use bytes::BytesMut;
-use http_base::{Response, StatusCode, header::CONTENT_LENGTH};
+use http_base::{StatusCode, Uri};
 use httparse::{EMPTY_HEADER, Status};
 use protocol::{
   Payload, Protocol,
@@ -13,7 +14,12 @@ use protocol::{
 };
 
 use crate::{
-  error::HttpError, request::Request, response::build_response_bytes,
+  config::Config,
+  error::HttpError,
+  file::{echo_body, empty_response, serve_file},
+  request::Request,
+  uri::{RequestPath, get_path},
+  work_dir::WorkDir,
 };
 
 /// Maximum number of headers accepted in one request.
@@ -24,16 +30,43 @@ const MAX_HEADER_SIZE: usize = 16 * 1024;
 const MAX_REQUEST_SIZE: usize = 1024 * 1024;
 
 /// The HTTP/1.1 stream protocol.
-#[derive(Default)]
 pub struct HttpProtocol {
+  config: Arc<Config>,
+  work_dir: WorkDir,
   buf: BytesMut,
   pending: VecDeque<Payload>,
 }
 
+impl Default for HttpProtocol {
+  fn default() -> Self {
+    Self::with_config(Config::default())
+  }
+}
+
 impl HttpProtocol {
-  /// Creates a new HTTP protocol instance.
+  /// Creates a new HTTP protocol instance with default configuration.
   pub fn new() -> Self {
     Self::default()
+  }
+
+  /// Creates a new HTTP protocol instance using `config`.
+  ///
+  /// # Examples
+  ///
+  /// ```no_run
+  /// use http::{HttpProtocol, config::Config};
+  ///
+  /// let protocol = HttpProtocol::with_config(Config::default());
+  /// # let _ = protocol;
+  /// ```
+  pub fn with_config(config: Config) -> Self {
+    Self::with_shared_config(Arc::new(config))
+  }
+
+  /// Creates a new HTTP protocol instance sharing `config` between connections.
+  pub(crate) fn with_shared_config(config: Arc<Config>) -> Self {
+    let work_dir = WorkDir::new(&config.work_dir);
+    Self { config, work_dir, buf: BytesMut::new(), pending: VecDeque::new() }
   }
 
   /// Parses one complete request from the internal buffer when available.
@@ -114,14 +147,41 @@ impl HttpProtocol {
 
   /// Builds a response for one request.
   fn handle_request(&mut self, request: &Request) -> Payload {
-    // Placeholder handler: echo the request body back to the client.
-    let body = request.body();
-    let response = Response::builder()
-      .status(StatusCode::OK)
-      .header(CONTENT_LENGTH, body.len().to_string())
-      .body(body)
-      .expect("valid response");
-    Payload::from(build_response_bytes(response))
+    match request.method() {
+      "GET" | "HEAD" => self.handle_file(request),
+      "POST" => Payload::from(echo_body(request.body())),
+      _ => Payload::from(empty_response(StatusCode::METHOD_NOT_ALLOWED)),
+    }
+  }
+
+  /// Builds a response that serves a file for a GET or HEAD request.
+  fn handle_file(&self, request: &Request) -> Payload {
+    match request.path().parse::<Uri>() {
+      Ok(uri) => match get_path(&uri) {
+        RequestPath::Index => {
+          let response = serve_file(
+            &self.work_dir,
+            &self.config.mime_types,
+            "",
+            request.method() == "HEAD",
+          );
+          Payload::from(response)
+        },
+        RequestPath::Concrete(path) => {
+          let response = serve_file(
+            &self.work_dir,
+            &self.config.mime_types,
+            path,
+            request.method() == "HEAD",
+          );
+          Payload::from(response)
+        },
+        RequestPath::Asterisk => {
+          Payload::from(empty_response(StatusCode::BAD_REQUEST))
+        },
+      },
+      Err(_) => Payload::from(empty_response(StatusCode::BAD_REQUEST)),
+    }
   }
 
   /// Writes as much pending response data as the current output budget allows.

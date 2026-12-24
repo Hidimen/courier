@@ -99,13 +99,14 @@ impl datagram::DatagramProtocol for EchoDatagramProtocol {
 ///
 /// The transport is created by the framework from the configured listen
 /// address; this type only declares the transport its protocol runs over.
+#[derive(Clone)]
 pub struct EchoProvider;
 
 impl StreamProvider for EchoProvider {
   type Transport = TcpTransport;
   type Protocol = EchoStreamProtocol;
 
-  fn protocol() -> Self::Protocol {
+  fn protocol(&self) -> Self::Protocol {
     Self::Protocol { buf: Vec::new() }
   }
 }
@@ -114,7 +115,7 @@ impl DatagramProvider for EchoProvider {
   type Transport = UdpTransport;
   type Protocol = EchoDatagramProtocol;
 
-  fn protocol() -> Self::Protocol {
+  fn protocol(&self) -> Self::Protocol {
     Self::Protocol { buf: Vec::new() }
   }
 }
@@ -130,7 +131,7 @@ pub fn builtin_module_entry(registry: &mut Registry<Depot>, _: ()) {
       env!("CARGO_PKG_VERSION"),
       env!("CARGO_PKG_DESCRIPTION"),
     )
-    .stream_provider(depot::provider::stream::<EchoProvider>())
-    .datagram_provider(depot::provider::datagram::<EchoProvider>()),
+    .stream_provider(depot::provider::stream(EchoProvider))
+    .datagram_provider(depot::provider::datagram(EchoProvider)),
   );
 }

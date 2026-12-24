@@ -9,6 +9,8 @@ use extension::builtin::Registry;
 
 /// Installs every builtin module compiled into this binary.
 pub(crate) fn register_all(
-  _registry: &mut Registry<Depot>, _config: &mut Config,
+  registry: &mut Registry<Depot>, config: &mut Config,
 ) {
+  echo::builtin_module_entry(registry, config.builtin("echo"));
+  http::builtin_module_entry(registry, config.builtin("http"));
 }
