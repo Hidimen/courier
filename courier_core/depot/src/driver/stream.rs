@@ -13,7 +13,7 @@ use bytes::BytesMut;
 use logger::error;
 use network::stream::{ReadHalf, Stream, WriteHalf};
 use protocol::{
-  CommandCell, Payload, Spawner, TimerId,
+  CommandCell, Payload, Spawner, Task, TimerId,
   effect::{Effect, Effects},
   stream::{
     Context, Input, Output, StreamProtocol,
@@ -30,8 +30,8 @@ use crate::timer::TimerSet;
 struct TokioSpawner;
 
 impl Spawner for TokioSpawner {
-  fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
-    tokio::spawn(future);
+  fn spawn(&self, task: Task) {
+    tokio::spawn(task.into_future());
   }
 }
 
@@ -94,7 +94,6 @@ struct Proto<P: StreamProtocol> {
   state: P,
   output: Output,
   effects: Effects<CloseMode>,
-  spawner: TokioSpawner,
 }
 
 impl<P: StreamProtocol> Proto<P> {
@@ -104,7 +103,6 @@ impl<P: StreamProtocol> Proto<P> {
       state,
       output: Output::new(P::OUTPUT_SIZE),
       effects: Effects::new(),
-      spawner: TokioSpawner,
     }
   }
 
@@ -117,7 +115,6 @@ impl<P: StreamProtocol> Proto<P> {
       &mut self.output,
       &mut self.effects,
       commands,
-      &self.spawner,
     );
     self.state.step(&mut context, input)
   }
@@ -133,7 +130,6 @@ impl<P: StreamProtocol> Proto<P> {
       &mut self.output,
       &mut self.effects,
       commands,
-      &self.spawner,
     );
     self.state.poll(&mut context, waker)
   }
@@ -302,6 +298,7 @@ struct StreamDriver<P: StreamProtocol, S: Stream> {
   sleep: Option<Pin<Box<Sleep>>>,
   sleep_for: Option<(Instant, TimerId)>,
   commands: CommandCell<P::Command>,
+  spawner: TokioSpawner,
   /// The protocol asked to stop reading (flow control, upgrade, ...).
   input_paused: bool,
   /// Queued bytes crossed the high watermark; stop reading and producing.
@@ -339,6 +336,7 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
       sleep: None,
       sleep_for: None,
       commands: CommandCell::new(),
+      spawner: TokioSpawner,
       input_paused: false,
       output_blocked: false,
       write_blocked: false,
@@ -617,6 +615,7 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
         Effect::SetReadPaused(paused) => self.input_paused = paused,
         Effect::ArmTimer(id, at) => self.timers.arm(id, at),
         Effect::CancelTimer(id) => self.timers.cancel(id),
+        Effect::Spawn(task) => self.spawner.spawn(task),
         Effect::Close(mode) => {
           close = Some(match close {
             Some(current) => current.merge(mode),

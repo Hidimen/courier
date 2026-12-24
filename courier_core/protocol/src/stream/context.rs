@@ -1,7 +1,7 @@
 use std::{future::Future, net::SocketAddr, time::Instant};
 
 use crate::{
-  CommandCell, CommandSender, Payload, Spawner, TimerId,
+  CommandCell, CommandSender, Payload, TimerId,
   effect::Effects,
   stream::{Output, OutputFull, close::CloseMode},
 };
@@ -12,16 +12,14 @@ pub struct Context<'a, C> {
   out: &'a mut Output,
   effects: &'a mut Effects<CloseMode>,
   commands: &'a CommandCell<C>,
-  spawner: &'a dyn Spawner,
 }
 
 impl<'a, C> Context<'a, C> {
   pub fn new(
     now: Instant, peer: SocketAddr, out: &'a mut Output,
     effects: &'a mut Effects<CloseMode>, commands: &'a CommandCell<C>,
-    spawner: &'a dyn Spawner,
   ) -> Self {
-    Self { now, peer, out, effects, commands, spawner }
+    Self { now, peer, out, effects, commands }
   }
 
   pub fn now(&self) -> Instant {
@@ -37,21 +35,22 @@ impl<'a, C> Context<'a, C> {
     self.commands.sender()
   }
 
-  /// Spawns a detached task on behalf of the protocol.
-  pub fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
-    self.spawner.spawn(Box::pin(future));
+  /// Records a detached task for the driver to spawn.
+  pub fn spawn(&mut self, future: impl Future<Output = ()> + Send + 'static) {
+    self.effects.spawn(future);
   }
 
-  /// Spawns a task whose output is delivered back as a command.
-  pub fn spawn_command(&self, future: impl Future<Output = C> + Send + 'static)
-  where
+  /// Records a task whose output is delivered back as a command.
+  pub fn spawn_command(
+    &mut self, future: impl Future<Output = C> + Send + 'static,
+  ) where
     C: Send + 'static,
   {
     let sender = self.command_sender();
-    self.spawner.spawn(Box::pin(async move {
+    self.effects.spawn(async move {
       let command = future.await;
       let _ = sender.send(command).await;
-    }));
+    });
   }
 
   /// Returns the number of bytes still available in the current output budget.
@@ -74,7 +73,7 @@ impl<'a, C> Context<'a, C> {
   /// };
   ///
   /// use protocol::{
-  ///   NoopSpawner, command,
+  ///   command,
   ///   effect::Effects,
   ///   stream::{Context, Output},
   /// };
@@ -88,7 +87,6 @@ impl<'a, C> Context<'a, C> {
   ///   &mut output,
   ///   &mut effects,
   ///   &commands,
-  ///   &NoopSpawner,
   /// );
   /// assert_eq!(context.write(b"hello"), 5);
   /// ```
@@ -115,7 +113,7 @@ impl<'a, C> Context<'a, C> {
   /// };
   ///
   /// use protocol::{
-  ///   NoopSpawner, command,
+  ///   command,
   ///   effect::Effects,
   ///   stream::{Context, Output},
   /// };
@@ -129,7 +127,6 @@ impl<'a, C> Context<'a, C> {
   ///   &mut output,
   ///   &mut effects,
   ///   &commands,
-  ///   &NoopSpawner,
   /// );
   /// context.write_all(b"hello").unwrap();
   /// ```
@@ -152,7 +149,7 @@ impl<'a, C> Context<'a, C> {
   /// };
   ///
   /// use protocol::{
-  ///   NoopSpawner, Payload, command,
+  ///   Payload, command,
   ///   effect::Effects,
   ///   stream::{Context, Output},
   /// };
@@ -166,7 +163,6 @@ impl<'a, C> Context<'a, C> {
   ///   &mut output,
   ///   &mut effects,
   ///   &commands,
-  ///   &NoopSpawner,
   /// );
   /// let mut bytes = Payload::from_static(b"hello");
   /// assert_eq!(context.write_bytes(&mut bytes), 5);
@@ -194,7 +190,7 @@ impl<'a, C> Context<'a, C> {
   /// };
   ///
   /// use protocol::{
-  ///   NoopSpawner, Payload, command,
+  ///   Payload, command,
   ///   effect::Effects,
   ///   stream::{Context, Output},
   /// };
@@ -208,7 +204,6 @@ impl<'a, C> Context<'a, C> {
   ///   &mut output,
   ///   &mut effects,
   ///   &commands,
-  ///   &NoopSpawner,
   /// );
   /// context.write_bytes_all(Payload::from_static(b"hello")).unwrap();
   /// ```

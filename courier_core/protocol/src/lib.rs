@@ -11,5 +11,5 @@ pub mod stream;
 pub use command::{CommandCell, CommandReceiver, CommandSender, SendError};
 pub use payload::Payload;
 pub use protocol::Protocol;
-pub use spawn::{NoopSpawner, Spawner};
+pub use spawn::{NoopSpawner, Spawner, Task};
 pub use timer::TimerId;

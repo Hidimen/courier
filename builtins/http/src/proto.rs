@@ -276,9 +276,7 @@ mod tests {
     time::Instant,
   };
 
-  use protocol::{
-    CommandCell, NoopSpawner, Payload, effect::Effects, stream::Output,
-  };
+  use protocol::{CommandCell, Payload, effect::Effects, stream::Output};
 
   use super::*;
 
@@ -304,7 +302,6 @@ mod tests {
         &mut output,
         &mut effects,
         &commands,
-        &NoopSpawner,
       );
       proto.step(&mut ctx, input).unwrap();
     }
@@ -324,7 +321,6 @@ mod tests {
         &mut output,
         &mut effects,
         &commands,
-        &NoopSpawner,
       );
       proto.poll(&mut ctx, Waker::noop())
     };

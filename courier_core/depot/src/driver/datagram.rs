@@ -19,7 +19,7 @@ use bytes::BytesMut;
 use logger::error;
 use network::transport::DatagramTransport;
 use protocol::{
-  CommandCell, Payload, Spawner, TimerId,
+  CommandCell, Payload, Spawner, Task, TimerId,
   datagram::{
     Context, DatagramProtocol, Input, Output,
     close::{self, CloseMode},
@@ -58,11 +58,8 @@ pub async fn drive_datagram<P: DatagramProtocol, T: DatagramTransport>(
 struct TokioSpawner;
 
 impl Spawner for TokioSpawner {
-  fn spawn(
-    &self,
-    future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
-  ) {
-    tokio::spawn(future);
+  fn spawn(&self, task: Task) {
+    tokio::spawn(task.into_future());
   }
 }
 
@@ -105,7 +102,6 @@ struct Proto<P: DatagramProtocol> {
   state: P,
   output: Output,
   effects: Effects<CloseMode>,
-  spawner: TokioSpawner,
 }
 
 impl<P: DatagramProtocol> Proto<P> {
@@ -115,7 +111,6 @@ impl<P: DatagramProtocol> Proto<P> {
       state,
       output: Output::new(P::OUTPUT_SIZE),
       effects: Effects::new(),
-      spawner: TokioSpawner,
     }
   }
 
@@ -128,7 +123,6 @@ impl<P: DatagramProtocol> Proto<P> {
       &mut self.output,
       &mut self.effects,
       commands,
-      &self.spawner,
     );
     self.state.step(&mut context, input)
   }
@@ -144,7 +138,6 @@ impl<P: DatagramProtocol> Proto<P> {
       &mut self.output,
       &mut self.effects,
       commands,
-      &self.spawner,
     );
     self.state.poll(&mut context, waker)
   }
@@ -167,6 +160,7 @@ struct DatagramDriver<P: DatagramProtocol, T: DatagramTransport> {
   sleep: Option<Pin<Box<Sleep>>>,
   sleep_for: Option<(Instant, TimerId)>,
   commands: CommandCell<P::Command>,
+  spawner: TokioSpawner,
   /// The protocol asked to stop reading (flow control, ...).
   input_paused: bool,
   /// The socket reached a terminal state.
@@ -194,6 +188,7 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
       sleep: None,
       sleep_for: None,
       commands: CommandCell::new(),
+      spawner: TokioSpawner,
       input_paused: false,
       transport_done: false,
       closed_delivered: false,
@@ -466,6 +461,7 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
         Effect::SetReadPaused(paused) => self.input_paused = paused,
         Effect::ArmTimer(id, at) => self.timers.arm(id, at),
         Effect::CancelTimer(id) => self.timers.cancel(id),
+        Effect::Spawn(task) => self.spawner.spawn(task),
         Effect::Close(mode) => {
           close = Some(match close {
             Some(current) => current.merge(mode),

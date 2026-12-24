@@ -6,13 +6,13 @@
 
 use std::time::Instant;
 
-use crate::TimerId;
+use crate::{TimerId, spawn::Task};
 
 /// A side effect requested by a protocol.
 ///
 /// `M` is the transport's close mode, so each transport only exposes the close
 /// variants it actually supports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Effect<M> {
   /// Flushes buffered output to the transport.
   Flush,
@@ -24,6 +24,8 @@ pub enum Effect<M> {
   ArmTimer(TimerId, Instant),
   /// Cancels the timer `id`.
   CancelTimer(TimerId),
+  /// Spawns a detached task on the driver's runtime.
+  Spawn(Task),
 }
 
 /// An ordered log of [`Effect`] values requested by a protocol.
@@ -38,7 +40,8 @@ pub enum Effect<M> {
 /// effects.pause_read();
 ///
 /// let log: Vec<_> = effects.drain().collect();
-/// assert_eq!(log, [Effect::Flush, Effect::SetReadPaused(true)]);
+/// assert!(matches!(log[0], Effect::Flush));
+/// assert!(matches!(log[1], Effect::SetReadPaused(true)));
 /// assert!(effects.is_empty());
 /// ```
 #[derive(Debug)]
@@ -101,5 +104,12 @@ impl<M> Effects<M> {
   /// Requests cancelling timer `id`.
   pub fn cancel_timer(&mut self, id: TimerId) {
     self.push(Effect::CancelTimer(id));
+  }
+
+  /// Requests spawning a detached task.
+  pub fn spawn(
+    &mut self, future: impl std::future::Future<Output = ()> + Send + 'static,
+  ) {
+    self.push(Effect::Spawn(Task::new(future)));
   }
 }
