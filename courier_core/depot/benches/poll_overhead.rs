@@ -76,7 +76,7 @@ impl StreamProtocol for BenchEcho {
   ) -> Result<(), Self::Error> {
     match input {
       Input::Data(payload) => {
-        let _ = ctx.write_bytes(payload);
+        let _ = ctx.write_bytes_all(payload);
         Ok(())
       },
       Input::Closed(_) => {
@@ -150,7 +150,7 @@ impl BenchStream {
     }
 
     let chunk = self.remaining.min(STREAM_CHUNK);
-    let _ = ctx.write_bytes(protocol::Payload::from(vec![0xCD; chunk]));
+    let _ = ctx.write_bytes_all(protocol::Payload::from(vec![0xCD; chunk]));
     self.remaining -= chunk;
   }
 }
@@ -187,11 +187,13 @@ impl StreamProtocol for BenchMultiPart {
   ) -> Result<(), Self::Error> {
     match input {
       Input::Data(_) => {
-        let _ = ctx
-          .write_bytes(protocol::Payload::from_static(&MULTIPART_HEADER_BYTES));
-        let _ = ctx
-          .write_bytes(protocol::Payload::from_static(&MULTIPART_BODY_BYTES));
-        let _ = ctx.write_bytes(protocol::Payload::from_static(
+        let _ = ctx.write_bytes_all(protocol::Payload::from_static(
+          &MULTIPART_HEADER_BYTES,
+        ));
+        let _ = ctx.write_bytes_all(protocol::Payload::from_static(
+          &MULTIPART_BODY_BYTES,
+        ));
+        let _ = ctx.write_bytes_all(protocol::Payload::from_static(
           &MULTIPART_TRAILER_BYTES,
         ));
         Ok(())

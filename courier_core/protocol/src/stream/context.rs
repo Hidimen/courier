@@ -2,23 +2,26 @@ use std::{future::Future, net::SocketAddr, time::Instant};
 
 use crate::{
   CommandCell, CommandSender, Payload, Spawner, TimerId,
-  stream::{Output, close::CloseMode},
+  effect::Effects,
+  stream::{Output, OutputFull, close::CloseMode},
 };
 
 pub struct Context<'a, C> {
   now: Instant,
   peer: SocketAddr,
   out: &'a mut Output,
+  effects: &'a mut Effects<CloseMode>,
   commands: &'a CommandCell<C>,
   spawner: &'a dyn Spawner,
 }
 
 impl<'a, C> Context<'a, C> {
   pub fn new(
-    peer: SocketAddr, out: &'a mut Output, commands: &'a CommandCell<C>,
+    now: Instant, peer: SocketAddr, out: &'a mut Output,
+    effects: &'a mut Effects<CloseMode>, commands: &'a CommandCell<C>,
     spawner: &'a dyn Spawner,
   ) -> Self {
-    Self { now: Instant::now(), peer, out, commands, spawner }
+    Self { now, peer, out, effects, commands, spawner }
   }
 
   pub fn now(&self) -> Instant {
@@ -56,59 +59,184 @@ impl<'a, C> Context<'a, C> {
     self.out.remaining()
   }
 
-  pub fn write(&mut self, src: &[u8]) -> usize {
-    self.out.write(src)
-  }
-
-  /// Write bytes into `buffer`.
+  /// Writes as many bytes as fit into the output buffer and returns the
+  /// number written.
   ///
-  /// # Returns
-  /// `Ok(())` means all data is written.
-  /// `Err(Payload)` means data is refused due to `len` is
-  /// greater than `budget`.
+  /// The write stops at the remaining output budget, so the return value is
+  /// smaller than `src.len()` when the budget runs out.
   ///
   /// # Examples
   ///
   /// ```rust
-  /// use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+  /// use std::{
+  ///   net::{IpAddr, Ipv4Addr, SocketAddr},
+  ///   time::Instant,
+  /// };
   ///
-  /// use protocol::{NoopSpawner, Payload, command, stream::{Context, Output}};
+  /// use protocol::{
+  ///   NoopSpawner, command,
+  ///   effect::Effects,
+  ///   stream::{Context, Output},
+  /// };
   ///
   /// let mut output = Output::new(1024);
+  /// let mut effects = Effects::new();
   /// let commands = command::CommandCell::<()>::new();
   /// let mut context = Context::new(
+  ///   Instant::now(),
   ///   SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
   ///   &mut output,
+  ///   &mut effects,
   ///   &commands,
   ///   &NoopSpawner,
   /// );
-  /// context.write_bytes(Payload::from_static(b"hello")).unwrap();
+  /// assert_eq!(context.write(b"hello"), 5);
   /// ```
-  pub fn write_bytes(&mut self, bytes: Payload) -> Result<(), Payload> {
+  pub fn write(&mut self, src: &[u8]) -> usize {
+    self.out.write(src)
+  }
+
+  /// Writes a whole byte slice into the output buffer atomically.
+  ///
+  /// The entire slice is accepted, or nothing is written when it does not fit
+  /// in the remaining output budget.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`OutputFull`] when `src.len()` is greater than the remaining
+  /// budget.
+  ///
+  /// # Examples
+  ///
+  /// ```rust
+  /// use std::{
+  ///   net::{IpAddr, Ipv4Addr, SocketAddr},
+  ///   time::Instant,
+  /// };
+  ///
+  /// use protocol::{
+  ///   NoopSpawner, command,
+  ///   effect::Effects,
+  ///   stream::{Context, Output},
+  /// };
+  ///
+  /// let mut output = Output::new(1024);
+  /// let mut effects = Effects::new();
+  /// let commands = command::CommandCell::<()>::new();
+  /// let mut context = Context::new(
+  ///   Instant::now(),
+  ///   SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+  ///   &mut output,
+  ///   &mut effects,
+  ///   &commands,
+  ///   &NoopSpawner,
+  /// );
+  /// context.write_all(b"hello").unwrap();
+  /// ```
+  pub fn write_all(&mut self, src: &[u8]) -> Result<(), OutputFull> {
+    self.out.write_all(src)
+  }
+
+  /// Writes as many bytes from `bytes` as fit into the output buffer and
+  /// returns the number written.
+  ///
+  /// The written prefix is split off from `bytes`, so the caller keeps the
+  /// unwritten tail without copying it.
+  ///
+  /// # Examples
+  ///
+  /// ```rust
+  /// use std::{
+  ///   net::{IpAddr, Ipv4Addr, SocketAddr},
+  ///   time::Instant,
+  /// };
+  ///
+  /// use protocol::{
+  ///   NoopSpawner, Payload, command,
+  ///   effect::Effects,
+  ///   stream::{Context, Output},
+  /// };
+  ///
+  /// let mut output = Output::new(1024);
+  /// let mut effects = Effects::new();
+  /// let commands = command::CommandCell::<()>::new();
+  /// let mut context = Context::new(
+  ///   Instant::now(),
+  ///   SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+  ///   &mut output,
+  ///   &mut effects,
+  ///   &commands,
+  ///   &NoopSpawner,
+  /// );
+  /// let mut bytes = Payload::from_static(b"hello");
+  /// assert_eq!(context.write_bytes(&mut bytes), 5);
+  /// ```
+  pub fn write_bytes(&mut self, bytes: &mut Payload) -> usize {
     self.out.write_bytes(bytes)
   }
 
+  /// Writes a whole [`Payload`] into the output buffer atomically.
+  ///
+  /// The payload is accepted in full, or it is returned unchanged when it does
+  /// not fit in the remaining output budget.
+  ///
+  /// # Errors
+  ///
+  /// Returns the payload back when its length is greater than the remaining
+  /// budget.
+  ///
+  /// # Examples
+  ///
+  /// ```rust
+  /// use std::{
+  ///   net::{IpAddr, Ipv4Addr, SocketAddr},
+  ///   time::Instant,
+  /// };
+  ///
+  /// use protocol::{
+  ///   NoopSpawner, Payload, command,
+  ///   effect::Effects,
+  ///   stream::{Context, Output},
+  /// };
+  ///
+  /// let mut output = Output::new(1024);
+  /// let mut effects = Effects::new();
+  /// let commands = command::CommandCell::<()>::new();
+  /// let mut context = Context::new(
+  ///   Instant::now(),
+  ///   SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+  ///   &mut output,
+  ///   &mut effects,
+  ///   &commands,
+  ///   &NoopSpawner,
+  /// );
+  /// context.write_bytes_all(Payload::from_static(b"hello")).unwrap();
+  /// ```
+  pub fn write_bytes_all(&mut self, bytes: Payload) -> Result<(), Payload> {
+    self.out.write_bytes_all(bytes)
+  }
+
   pub fn flush(&mut self) {
-    self.out.flush();
+    self.effects.flush();
   }
 
   pub fn close(&mut self, mode: CloseMode) {
-    self.out.close(mode);
+    self.effects.close(mode);
   }
 
   pub fn pause_read(&mut self) {
-    self.out.pause_read();
+    self.effects.pause_read();
   }
 
   pub fn resume_read(&mut self) {
-    self.out.resume_read();
+    self.effects.resume_read();
   }
 
   pub fn arm_timer(&mut self, id: TimerId, at: Instant) {
-    self.out.arm_timer(id, at);
+    self.effects.arm_timer(id, at);
   }
 
   pub fn cancel_timer(&mut self, id: TimerId) {
-    self.out.cancel_timer(id);
+    self.effects.cancel_timer(id);
   }
 }

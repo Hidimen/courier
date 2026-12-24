@@ -1,31 +1,58 @@
-use std::{mem::take, net::SocketAddr, time::Instant};
+use std::{mem::take, net::SocketAddr};
 
-use crate::{
-  Payload, TimerId,
-  datagram::{
-    close::CloseMode,
-    effect::{EffectBuf, TimerOp},
-  },
-};
+use crate::Payload;
 
+/// A buffer that collects the datagrams a protocol wants to send.
+///
+/// # Examples
+///
+/// ```rust
+/// use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+///
+/// use protocol::{Payload, datagram::Output};
+///
+/// let mut output = Output::new(1024);
+/// let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+/// output.write_bytes(peer, Payload::from_static(b"hello")).unwrap();
+/// let (parts, len) = output.take_bytes();
+/// assert_eq!(len, 5);
+/// assert_eq!(parts.len(), 1);
+/// ```
 pub struct Output {
   parts: Vec<(SocketAddr, Payload)>,
-  effects: EffectBuf,
   budget: usize,
   remaining: usize,
 }
 
 impl Output {
+  /// Creates an empty output with the given byte budget.
+  ///
+  /// # Examples
+  ///
+  /// ```rust
+  /// use protocol::datagram::Output;
+  ///
+  /// let output = Output::new(1024);
+  /// assert_eq!(output.remaining(), 1024);
+  /// ```
   pub fn new(budget: usize) -> Self {
-    Self {
-      parts: Vec::new(),
-      effects: EffectBuf::new(),
-      budget,
-      remaining: budget,
-    }
+    Self { parts: Vec::new(), budget, remaining: budget }
   }
 
   /// Returns the number of bytes still available in the current step.
+  ///
+  /// # Examples
+  ///
+  /// ```rust
+  /// use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+  ///
+  /// use protocol::{Payload, datagram::Output};
+  ///
+  /// let mut output = Output::new(8);
+  /// let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+  /// output.write_bytes(peer, Payload::from_static(b"hello")).unwrap();
+  /// assert_eq!(output.remaining(), 3);
+  /// ```
   pub fn remaining(&self) -> usize {
     self.remaining
   }
@@ -33,8 +60,8 @@ impl Output {
   /// Write bytes into `buffer`.
   ///
   /// # Returns
-  /// `None` means all data is written.
-  /// `Some((SocketAddr, Payload))` means data is refused due to `len` is
+  /// `Ok(())` means all data is written.
+  /// `Err((SocketAddr, Payload))` means data is refused due to `len` is
   /// greater than `budget`.
   ///
   /// # Examples
@@ -61,10 +88,6 @@ impl Output {
       self.remaining -= len;
       Ok(())
     }
-  }
-
-  pub fn get_effects(&mut self) -> &mut EffectBuf {
-    &mut self.effects
   }
 
   /// Takes every buffered datagram together with the total byte length.
@@ -121,50 +144,5 @@ impl Output {
     self.remaining = self.budget;
     dst.append(&mut self.parts);
     len
-  }
-
-  pub fn flush(&mut self) {
-    self.effects.flush();
-  }
-
-  pub fn pause_read(&mut self) {
-    self.effects.pause_read();
-  }
-
-  pub fn resume_read(&mut self) {
-    self.effects.resume_read();
-  }
-
-  pub fn close(&mut self, mode: CloseMode) {
-    self.effects.close(mode);
-  }
-
-  pub fn arm_timer(&mut self, id: TimerId, at: Instant) {
-    self.effects.arm_timer(id, at);
-  }
-
-  pub fn cancel_timer(&mut self, id: TimerId) {
-    self.effects.cancel_timer(id);
-  }
-
-  pub fn take_timer_effect(&mut self) -> Vec<(TimerId, TimerOp)> {
-    self.effects.take_timer_effect()
-  }
-
-  /// Returns `true` when at least one effect has been buffered.
-  pub fn has_effects(&self) -> bool {
-    self.effects.has_effects()
-  }
-
-  pub fn take_flush_effect(&mut self) -> bool {
-    self.effects.take_flush_effect()
-  }
-
-  pub fn take_reader_effect(&mut self) -> Option<bool> {
-    self.effects.take_reader_effect()
-  }
-
-  pub fn take_close_effect(&mut self) -> Option<CloseMode> {
-    self.effects.take_close_effect()
   }
 }

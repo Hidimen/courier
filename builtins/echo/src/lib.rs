@@ -44,7 +44,7 @@ impl stream::StreamProtocol for EchoStreamProtocol {
       stream::Input::Data(bytes) => {
         let response = bytes.to_vec();
 
-        if let Err(payload) = ctx.write_bytes(Payload::from(response)) {
+        if let Err(payload) = ctx.write_bytes_all(Payload::from(response)) {
           self.buf.push(payload);
         }
 

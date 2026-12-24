@@ -1,6 +1,5 @@
 pub mod close;
 mod context;
-pub mod effect;
 mod input;
 mod output;
 mod protocol;

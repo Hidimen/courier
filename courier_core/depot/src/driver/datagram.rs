@@ -23,8 +23,8 @@ use protocol::{
   datagram::{
     Context, DatagramProtocol, Input, Output,
     close::{self, CloseMode},
-    effect::TimerOp,
   },
+  effect::{Effect, Effects},
 };
 use sync::handle::ShutdownHandle;
 use tokio::time::{Instant as TokioInstant, Sleep, sleep_until};
@@ -104,6 +104,7 @@ struct Proto<P: DatagramProtocol> {
   peer: SocketAddr,
   state: P,
   output: Output,
+  effects: Effects<CloseMode>,
   spawner: TokioSpawner,
 }
 
@@ -113,6 +114,7 @@ impl<P: DatagramProtocol> Proto<P> {
       peer: local,
       state,
       output: Output::new(P::OUTPUT_SIZE),
+      effects: Effects::new(),
       spawner: TokioSpawner,
     }
   }
@@ -120,8 +122,14 @@ impl<P: DatagramProtocol> Proto<P> {
   fn step(
     &mut self, commands: &CommandCell<P::Command>, input: Input<P::Command>,
   ) -> Result<(), P::Error> {
-    let mut context =
-      Context::new(self.peer, &mut self.output, commands, &self.spawner);
+    let mut context = Context::new(
+      Instant::now(),
+      self.peer,
+      &mut self.output,
+      &mut self.effects,
+      commands,
+      &self.spawner,
+    );
     self.state.step(&mut context, input)
   }
 
@@ -130,8 +138,14 @@ impl<P: DatagramProtocol> Proto<P> {
   fn poll(
     &mut self, commands: &CommandCell<P::Command>, waker: &Waker,
   ) -> Poll<Result<(), P::Error>> {
-    let mut context =
-      Context::new(self.peer, &mut self.output, commands, &self.spawner);
+    let mut context = Context::new(
+      Instant::now(),
+      self.peer,
+      &mut self.output,
+      &mut self.effects,
+      commands,
+      &self.spawner,
+    );
     self.state.poll(&mut context, waker)
   }
 
@@ -345,7 +359,7 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
           match poll {
             Poll::Pending
               if produced > 0
-                || proto.output.has_effects()
+                || !proto.effects.is_empty()
                 || commands_activated =>
             {
               Poll::Ready(Wake::ProtocolPending)
@@ -439,25 +453,29 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
     self.timers.clear();
   }
 
-  /// Applies the effects buffered by the protocol and returns the close request
-  /// (if any).
+  /// Applies the effects recorded by the protocol and returns the merged close
+  /// request (if any).
   fn apply_effects(&mut self) -> Option<CloseMode> {
-    // A datagram socket has no buffered writer, so a flush request has no
-    // counterpart here; draining it keeps the effect buffer in sync.
-    let _ = self.proto.output.take_flush_effect();
+    let mut close: Option<CloseMode> = None;
 
-    if let Some(state) = self.proto.output.take_reader_effect() {
-      self.input_paused = state;
-    }
-
-    for (id, op) in self.proto.output.take_timer_effect() {
-      match op {
-        TimerOp::Create(at) => self.timers.arm(id, at),
-        TimerOp::Remove => self.timers.cancel(id),
+    for effect in self.proto.effects.drain() {
+      match effect {
+        // A datagram socket has no buffered writer, so a flush request has no
+        // counterpart here and is ignored.
+        Effect::Flush => {},
+        Effect::SetReadPaused(paused) => self.input_paused = paused,
+        Effect::ArmTimer(id, at) => self.timers.arm(id, at),
+        Effect::CancelTimer(id) => self.timers.cancel(id),
+        Effect::Close(mode) => {
+          close = Some(match close {
+            Some(current) => current.merge(mode),
+            None => mode,
+          });
+        },
       }
     }
 
-    self.proto.output.take_close_effect()
+    close
   }
 
   /// Sends every queued datagram to the peer it was addressed to.

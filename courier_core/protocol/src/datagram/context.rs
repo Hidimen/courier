@@ -3,22 +3,25 @@ use std::{future::Future, net::SocketAddr, time::Instant};
 use crate::{
   CommandCell, CommandSender, Payload, Spawner, TimerId,
   datagram::{Output, close::CloseMode},
+  effect::Effects,
 };
 
 pub struct Context<'a, C> {
   now: Instant,
   peer: SocketAddr,
   out: &'a mut Output,
+  effects: &'a mut Effects<CloseMode>,
   commands: &'a CommandCell<C>,
   spawner: &'a dyn Spawner,
 }
 
 impl<'a, C> Context<'a, C> {
   pub fn new(
-    peer: SocketAddr, out: &'a mut Output, commands: &'a CommandCell<C>,
+    now: Instant, peer: SocketAddr, out: &'a mut Output,
+    effects: &'a mut Effects<CloseMode>, commands: &'a CommandCell<C>,
     spawner: &'a dyn Spawner,
   ) -> Self {
-    Self { now: Instant::now(), peer, out, commands, spawner }
+    Self { now, peer, out, effects, commands, spawner }
   }
 
   pub fn now(&self) -> Instant {
@@ -66,15 +69,25 @@ impl<'a, C> Context<'a, C> {
   /// # Examples
   ///
   /// ```rust
-  /// use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+  /// use std::{
+  ///   net::{IpAddr, Ipv4Addr, SocketAddr},
+  ///   time::Instant,
+  /// };
   ///
-  /// use protocol::{NoopSpawner, Payload, command, datagram::{Context, Output}};
+  /// use protocol::{
+  ///   NoopSpawner, Payload, command,
+  ///   datagram::{Context, Output},
+  ///   effect::Effects,
+  /// };
   ///
   /// let mut output = Output::new(1024);
+  /// let mut effects = Effects::new();
   /// let commands = command::CommandCell::<()>::new();
   /// let mut context = Context::new(
+  ///   Instant::now(),
   ///   SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
   ///   &mut output,
+  ///   &mut effects,
   ///   &commands,
   ///   &NoopSpawner,
   /// );
@@ -87,26 +100,26 @@ impl<'a, C> Context<'a, C> {
   }
 
   pub fn flush(&mut self) {
-    self.out.flush();
+    self.effects.flush();
   }
 
   pub fn close(&mut self, mode: CloseMode) {
-    self.out.close(mode);
+    self.effects.close(mode);
   }
 
   pub fn pause_read(&mut self) {
-    self.out.pause_read();
+    self.effects.pause_read();
   }
 
   pub fn resume_read(&mut self) {
-    self.out.resume_read();
+    self.effects.resume_read();
   }
 
   pub fn arm_timer(&mut self, id: TimerId, at: Instant) {
-    self.out.arm_timer(id, at);
+    self.effects.arm_timer(id, at);
   }
 
   pub fn cancel_timer(&mut self, id: TimerId) {
-    self.out.cancel_timer(id);
+    self.effects.cancel_timer(id);
   }
 }

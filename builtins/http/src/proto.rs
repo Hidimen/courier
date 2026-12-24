@@ -188,28 +188,14 @@ impl HttpProtocol {
   fn drain_output(&mut self, ctx: &mut Context<'_, ()>) -> bool {
     let mut wrote = false;
 
-    loop {
-      let budget = ctx.remaining_output();
-      if budget == 0 {
+    while let Some(front) = self.pending.front_mut() {
+      if ctx.write_bytes(front) == 0 {
         break;
       }
 
-      let Some(front_len) = self.pending.front().map(Payload::len) else {
-        break;
-      };
-
-      let chunk = if front_len <= budget {
-        self.pending.pop_front().expect("checked front above")
-      } else {
-        self.pending.front_mut().expect("checked front above").split_to(budget)
-      };
-
-      match ctx.write_bytes(chunk) {
-        Ok(()) => wrote = true,
-        Err(chunk) => {
-          self.pending.push_front(chunk);
-          break;
-        },
+      wrote = true;
+      if front.is_empty() {
+        self.pending.pop_front();
       }
     }
 
@@ -287,9 +273,12 @@ mod tests {
   use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     task::Poll,
+    time::Instant,
   };
 
-  use protocol::{CommandCell, NoopSpawner, Payload, stream::Output};
+  use protocol::{
+    CommandCell, NoopSpawner, Payload, effect::Effects, stream::Output,
+  };
 
   use super::*;
 
@@ -307,9 +296,16 @@ mod tests {
   ) -> Vec<u8> {
     let commands = CommandCell::<()>::new();
     let mut output = Output::new(budget);
+    let mut effects = Effects::new();
     {
-      let mut ctx =
-        Context::new(peer_addr(), &mut output, &commands, &NoopSpawner);
+      let mut ctx = Context::new(
+        Instant::now(),
+        peer_addr(),
+        &mut output,
+        &mut effects,
+        &commands,
+        &NoopSpawner,
+      );
       proto.step(&mut ctx, input).unwrap();
     }
     take_output(&mut output)
@@ -320,9 +316,16 @@ mod tests {
   ) -> (Vec<u8>, Poll<Result<(), HttpError>>) {
     let commands = CommandCell::<()>::new();
     let mut output = Output::new(budget);
+    let mut effects = Effects::new();
     let polled = {
-      let mut ctx =
-        Context::new(peer_addr(), &mut output, &commands, &NoopSpawner);
+      let mut ctx = Context::new(
+        Instant::now(),
+        peer_addr(),
+        &mut output,
+        &mut effects,
+        &commands,
+        &NoopSpawner,
+      );
       proto.poll(&mut ctx, Waker::noop())
     };
     (take_output(&mut output), polled)

@@ -14,10 +14,10 @@ use logger::error;
 use network::stream::{ReadHalf, Stream, WriteHalf};
 use protocol::{
   CommandCell, Payload, Spawner, TimerId,
+  effect::{Effect, Effects},
   stream::{
     Context, Input, Output, StreamProtocol,
     close::{self, CloseMode},
-    effect::TimerOp,
   },
 };
 use sync::{activity_tracker::ActivityTracker, handle::ShutdownHandle};
@@ -93,6 +93,7 @@ struct Proto<P: StreamProtocol> {
   peer: SocketAddr,
   state: P,
   output: Output,
+  effects: Effects<CloseMode>,
   spawner: TokioSpawner,
 }
 
@@ -102,6 +103,7 @@ impl<P: StreamProtocol> Proto<P> {
       peer,
       state,
       output: Output::new(P::OUTPUT_SIZE),
+      effects: Effects::new(),
       spawner: TokioSpawner,
     }
   }
@@ -109,8 +111,14 @@ impl<P: StreamProtocol> Proto<P> {
   fn step(
     &mut self, commands: &CommandCell<P::Command>, input: Input<P::Command>,
   ) -> Result<(), P::Error> {
-    let mut context =
-      Context::new(self.peer, &mut self.output, commands, &self.spawner);
+    let mut context = Context::new(
+      Instant::now(),
+      self.peer,
+      &mut self.output,
+      &mut self.effects,
+      commands,
+      &self.spawner,
+    );
     self.state.step(&mut context, input)
   }
 
@@ -119,8 +127,14 @@ impl<P: StreamProtocol> Proto<P> {
   fn poll(
     &mut self, commands: &CommandCell<P::Command>, waker: &Waker,
   ) -> Poll<Result<(), P::Error>> {
-    let mut context =
-      Context::new(self.peer, &mut self.output, commands, &self.spawner);
+    let mut context = Context::new(
+      Instant::now(),
+      self.peer,
+      &mut self.output,
+      &mut self.effects,
+      commands,
+      &self.spawner,
+    );
     self.state.poll(&mut context, waker)
   }
 
@@ -517,7 +531,7 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
           match poll {
             Poll::Pending
               if produced > 0
-                || proto.output.has_effects()
+                || !proto.effects.is_empty()
                 || commands_activated =>
             {
               Poll::Ready(Wake::ProtocolPending)
@@ -591,21 +605,28 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
     self.timers.clear();
   }
 
-  /// Applies the effects buffered by the protocol and returns the flush flag
-  /// together with the close request (if any).
+  /// Applies the effects recorded by the protocol and returns the flush flag
+  /// together with the merged close request (if any).
   fn apply_effects(&mut self) -> (bool, Option<CloseMode>) {
-    let flush_requested = self.proto.output.take_flush_effect();
-    if let Some(state) = self.proto.output.take_reader_effect() {
-      self.input_paused = state;
-    }
-    for (id, op) in self.proto.output.take_timer_effect() {
-      match op {
-        TimerOp::Create(at) => self.timers.arm(id, at),
-        TimerOp::Remove => self.timers.cancel(id),
+    let mut flush = false;
+    let mut close: Option<CloseMode> = None;
+
+    for effect in self.proto.effects.drain() {
+      match effect {
+        Effect::Flush => flush = true,
+        Effect::SetReadPaused(paused) => self.input_paused = paused,
+        Effect::ArmTimer(id, at) => self.timers.arm(id, at),
+        Effect::CancelTimer(id) => self.timers.cancel(id),
+        Effect::Close(mode) => {
+          close = Some(match close {
+            Some(current) => current.merge(mode),
+            None => mode,
+          });
+        },
       }
     }
 
-    (flush_requested, self.proto.output.take_close_effect())
+    (flush, close)
   }
 
   /// Writes as much pending data as the socket accepts and refreshes the
@@ -803,15 +824,11 @@ mod tests {
         Input::Opened => {
           self.commands = Some(ctx.command_sender());
           if let Some(remaining) = self.remaining.as_mut() {
-            let budget = ctx.remaining_output();
-            if budget > 0 {
-              let chunk = remaining.split_to(remaining.len().min(budget));
-              let _ = ctx.write_bytes(chunk);
-            }
+            ctx.write_bytes(remaining);
           }
         },
         Input::Command("ping") => {
-          let _ = ctx.write_bytes(Payload::from_static(b"pong"));
+          let _ = ctx.write_bytes_all(Payload::from_static(b"pong"));
           ctx.flush();
           ctx.close(CloseMode::Graceful);
         },
@@ -821,7 +838,7 @@ mod tests {
         },
         Input::Closed(protocol::stream::close::CloseReason::PeerClose) => {
           if let Some(response) = self.response.take() {
-            let _ = ctx.write_bytes(response);
+            let _ = ctx.write_bytes_all(response);
           }
           ctx.close(CloseMode::Half);
         },
@@ -837,11 +854,7 @@ mod tests {
       waker: &std::task::Waker,
     ) -> std::task::Poll<Result<(), Self::Error>> {
       if let Some(remaining) = self.remaining.as_mut() {
-        let budget = ctx.remaining_output();
-        if budget > 0 {
-          let chunk = remaining.split_to(remaining.len().min(budget));
-          let _ = ctx.write_bytes(chunk);
-        }
+        ctx.write_bytes(remaining);
 
         if !remaining.is_empty() {
           waker.wake_by_ref();
@@ -960,7 +973,7 @@ mod tests {
             });
           },
           Input::Command("ready") => {
-            let _ = ctx.write_bytes(Payload::from_static(b"done"));
+            let _ = ctx.write_bytes_all(Payload::from_static(b"done"));
             ctx.flush();
             ctx.close(CloseMode::Graceful);
           },
