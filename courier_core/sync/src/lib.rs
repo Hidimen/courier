@@ -1,2 +1,5 @@
 pub mod activity_tracker;
-pub mod handle;
+pub mod cancellation;
+mod waiter;
+
+pub use cancellation::{CancellationToken, WaitForCancellation};

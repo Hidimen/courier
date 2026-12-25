@@ -12,8 +12,8 @@ tokio = { workspace = true, features = ["macros", "rt", "time"] }
 [dependencies]
 crossbeam-channel.workspace = true
 logger = { path = "../logger" }
+sync = { path = "../sync" }
 tokio = { workspace = true, features = ["macros", "rt", "sync"] }
-tokio-util.workspace = true
 thiserror.workspace = true
 dashmap = "6.2.1"
 marquage.workspace = true

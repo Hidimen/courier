@@ -599,9 +599,9 @@ dependencies = [
  "dashmap",
  "logger",
  "marquage",
+ "sync",
  "thiserror 2.0.21",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]
@@ -676,16 +676,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
+name = "fs"
+version = "0.1.0-alpha.3"
+
+[[package]]
 name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
-
-[[package]]
-name = "futures-sink"
-version = "0.3.34"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1944426bf7d03f1d14f708785e4b33efd750b36d48a157b836b3efc15ede8e1d"
 
 [[package]]
 name = "futures-task"
@@ -2649,7 +2647,6 @@ name = "sync"
 version = "0.1.0-alpha.3"
 dependencies = [
  "tokio",
- "tokio-util",
 ]
 
 [[package]]
@@ -2773,19 +2770,6 @@ dependencies = [
  "futures-core",
  "tokio",
  "tokio-stream",
-]
-
-[[package]]
-name = "tokio-util"
-version = "0.7.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
-dependencies = [
- "bytes",
- "futures-core",
- "futures-sink",
- "pin-project-lite",
- "tokio",
 ]
 
 [[package]]
@@ -2968,7 +2952,6 @@ dependencies = [
  "marquage",
  "thiserror 2.0.21",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]

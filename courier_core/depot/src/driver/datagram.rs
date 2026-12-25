@@ -26,7 +26,7 @@ use protocol::{
   },
   effect::{Effect, Effects},
 };
-use sync::handle::ShutdownHandle;
+use sync::CancellationToken;
 use tokio::time::{Instant as TokioInstant, Sleep, sleep_until};
 
 use crate::timer::TimerSet;
@@ -40,7 +40,7 @@ use crate::timer::TimerSet;
 /// **Note**: the driver is crate-internal; a builtin reaches it through
 /// [`Depot::run_datagram`](crate::Depot::run_datagram).
 pub async fn drive_datagram<P: DatagramProtocol, T: DatagramTransport>(
-  protocol: P, shutdown_handle: ShutdownHandle, transport: T,
+  protocol: P, shutdown_token: CancellationToken, transport: T,
 ) {
   let local = match transport.local_addr() {
     Ok(local) => local,
@@ -50,7 +50,7 @@ pub async fn drive_datagram<P: DatagramProtocol, T: DatagramTransport>(
     },
   };
 
-  DatagramDriver::new(protocol, local, transport).run(&shutdown_handle).await;
+  DatagramDriver::new(protocol, local, transport).run(&shutdown_token).await;
 }
 
 /// A [`Spawner`] backed by Tokio.
@@ -197,8 +197,8 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
     }
   }
 
-  async fn run(mut self, shutdown: &ShutdownHandle) {
-    let shutdown_wait = shutdown.wait();
+  async fn run(mut self, shutdown: &CancellationToken) {
+    let shutdown_wait = shutdown.cancelled();
     tokio::pin!(shutdown_wait);
 
     loop {

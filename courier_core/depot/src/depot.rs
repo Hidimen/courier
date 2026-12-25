@@ -11,7 +11,7 @@ use host_abi::MetricsRegistration;
 use logger::{error, info};
 use network::transport::{StreamTransport, Transport};
 use protocol::Protocol;
-use sync::{activity_tracker::ActivityTracker, handle::ShutdownHandle};
+use sync::{CancellationToken, activity_tracker::ActivityTracker};
 use tokio::{task::JoinSet, time::sleep};
 
 use metrics::Monitor;
@@ -26,7 +26,8 @@ use crate::{
 pub struct Depot {
   handles: JoinSet<()>,
   plugin_manager: PluginManager,
-  shutdown_handle: ShutdownHandle,
+  cancellation_token: CancellationToken,
+  shutdown_timeout: usize,
   build_info: BuildInfo,
   monitor: Option<Arc<Monitor>>,
 }
@@ -45,7 +46,7 @@ impl Depot {
   pub fn new(
     root: PathBuf, config: &Config,
   ) -> Result<Self, metrics::BuildError> {
-    let shutdown_handle = ShutdownHandle::new(config.shutdown_timeout);
+    let cancellation_token = CancellationToken::new();
     let plugin_dir = root.join("plugins");
     let monitor = Monitor::from_config(&config.metrics).map_or_else(|| {
       info!("Monitor is disabled");
@@ -81,7 +82,8 @@ impl Depot {
     Ok(Self {
       handles: JoinSet::new(),
       plugin_manager,
-      shutdown_handle,
+      cancellation_token,
+      shutdown_timeout: config.shutdown_timeout,
       build_info: BuildInfo { transport: "<Unknown>", protocol: "<Unknown>" },
       monitor,
     })
@@ -146,7 +148,8 @@ impl Depot {
     self.build_info.protocol = <Pvd::Protocol as Protocol>::NAME;
 
     let transport = <Pvd::Transport as Transport>::bind(addr)?;
-    let shutdown_handle_child = self.child_handle();
+    let shutdown_token = self.cancellation_token.child_token();
+    let shutdown_timeout = self.shutdown_timeout;
 
     self.handles.spawn(async move {
       let connection_count = Arc::new(ActivityTracker::new());
@@ -154,13 +157,13 @@ impl Depot {
       loop {
         let res = tokio::select! {
           result = transport.accept() => result,
-          _ = shutdown_handle_child.wait() => break
+          _ = shutdown_token.cancelled() => break
         };
 
         match res {
           Ok(stream) => {
             let protocol = provider.protocol();
-            let child = shutdown_handle_child.child();
+            let child = shutdown_token.child_token();
             let connection_count_cloned = connection_count.clone();
 
             tokio::spawn(async move {
@@ -190,8 +193,7 @@ impl Depot {
       }
 
       // Entering stopping logic
-      let timeout =
-        sleep(Duration::from_millis(shutdown_handle_child.timeout() as u64));
+      let timeout = sleep(Duration::from_millis(shutdown_timeout as u64));
 
       tokio::select! {
         _ = connection_count.wait() => {},
@@ -217,11 +219,11 @@ impl Depot {
     self.build_info.protocol = <Pvd::Protocol as Protocol>::NAME;
 
     let transport = <Pvd::Transport as Transport>::bind(addr)?;
-    let shutdown_handle_child = self.child_handle();
+    let shutdown_token = self.cancellation_token.child_token();
     let protocol = provider.protocol();
 
     self.handles.spawn(async move {
-      drive_datagram(protocol, shutdown_handle_child, transport).await;
+      drive_datagram(protocol, shutdown_token, transport).await;
     });
 
     Ok(())
@@ -229,8 +231,8 @@ impl Depot {
 
   /// Waits for the root token to be cancelled and then joins every pod.
   ///
-  /// Cancelling the root token — through the handle obtained from
-  /// [`shutdown_handle`](Self::shutdown_handle) — stops every pod at once.
+  /// Cancelling the root token — through the token obtained from
+  /// [`cancellation_token`](Self::cancellation_token) — stops every pod at once.
   /// Each pod is joined afterwards, so this
   /// resolves only once every pod task has ended and the host may flush
   /// the event bus and the logger without losing records.
@@ -248,20 +250,12 @@ impl Depot {
     self.plugin_manager.unload_all();
   }
 
-  /// Returns the instance-wide (root) shutdown handle.
+  /// Returns the instance-wide (root) cancellation token.
   ///
-  /// Cancelling it stops every pod of this instance; this is the handle
+  /// Cancelling it stops every pod of this instance; this is the token
   /// the host drives its shutdown paths with.
-  pub fn shutdown_handle(&self) -> ShutdownHandle {
-    self.shutdown_handle.clone()
-  }
-
-  /// Returns a shutdown handle scoped to a single pod.
-  ///
-  /// Cancelling it stops that pod only, leaving its siblings serving;
-  /// this is the handle a pod is created with.
-  pub fn child_handle(&self) -> ShutdownHandle {
-    self.shutdown_handle.child()
+  pub fn cancellation_token(&self) -> CancellationToken {
+    self.cancellation_token.clone()
   }
 
   /// Returns the build information collected from the provider.

@@ -8,5 +8,6 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-tokio = { workspace = true, features = ["sync"] }
-tokio-util.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "time"] }

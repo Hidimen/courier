@@ -11,12 +11,12 @@ use std::{
 
 use dashmap::DashMap;
 use logger::error;
+use sync::CancellationToken;
 use tokio::{
   select,
   sync::mpsc::{Sender, error::TrySendError},
   task::JoinHandle,
 };
-use tokio_util::sync::CancellationToken;
 
 use crate::{
   Event,

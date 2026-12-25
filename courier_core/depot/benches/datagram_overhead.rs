@@ -171,7 +171,7 @@ async fn run_depot<P: DatagramProvider>(
   ready_tx.send(()).expect("signal framework server ready");
 
   let _ = stop_rx.await;
-  depot.shutdown_handle().shutdown();
+  depot.cancellation_token().cancel();
   depot.wait().await;
 }
 

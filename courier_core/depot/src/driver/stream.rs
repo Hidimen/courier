@@ -20,7 +20,7 @@ use protocol::{
     close::{self, CloseMode},
   },
 };
-use sync::{activity_tracker::ActivityTracker, handle::ShutdownHandle};
+use sync::{CancellationToken, activity_tracker::ActivityTracker};
 use tokio::time::{Instant as TokioInstant, Sleep, sleep_until};
 
 use crate::timer::TimerSet;
@@ -36,7 +36,7 @@ impl Spawner for TokioSpawner {
 }
 
 pub async fn drive_stream<P: StreamProtocol, S: Stream>(
-  protocol: P, shutdown_handle: ShutdownHandle,
+  protocol: P, shutdown_token: CancellationToken,
   connection_count: Arc<ActivityTracker>, stream: S,
 ) {
   let peer = match stream.peer_addr() {
@@ -48,7 +48,7 @@ pub async fn drive_stream<P: StreamProtocol, S: Stream>(
   };
 
   connection_count.acquire();
-  StreamDriver::new(protocol, peer, stream).run(&shutdown_handle).await;
+  StreamDriver::new(protocol, peer, stream).run(&shutdown_token).await;
   connection_count.release();
 }
 
@@ -348,8 +348,8 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
     }
   }
 
-  async fn run(mut self, shutdown: &ShutdownHandle) {
-    let shutdown_wait = shutdown.wait();
+  async fn run(mut self, shutdown: &CancellationToken) {
+    let shutdown_wait = shutdown.cancelled();
     tokio::pin!(shutdown_wait);
 
     loop {
@@ -793,7 +793,7 @@ mod tests {
       Context as ProtoContext, Input, StreamProtocol, close::CloseMode,
     },
   };
-  use sync::{activity_tracker::ActivityTracker, handle::ShutdownHandle};
+  use sync::{CancellationToken, activity_tracker::ActivityTracker};
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
   use super::drive_stream;
@@ -878,8 +878,8 @@ mod tests {
 
   fn spawn_driver(
     protocol: StreamProto, stream: tokio::net::TcpStream,
-  ) -> (tokio::task::JoinHandle<()>, ShutdownHandle) {
-    let shutdown = ShutdownHandle::new(100);
+  ) -> (tokio::task::JoinHandle<()>, CancellationToken) {
+    let shutdown = CancellationToken::new();
     let handle = shutdown.clone();
     let tracker = Arc::new(ActivityTracker::new());
     let task = tokio::spawn(async move {
@@ -983,7 +983,7 @@ mod tests {
     }
 
     let (mut client, server) = connected_pair().await;
-    let shutdown = ShutdownHandle::new(100);
+    let shutdown = CancellationToken::new();
     let tracker = Arc::new(ActivityTracker::new());
     let task = tokio::spawn(async move {
       drive_stream(

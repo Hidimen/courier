@@ -106,8 +106,7 @@ pub fn handle(args: StartArgs) -> anyhow::Result<()> {
   run(config)
 }
 
-/// Runs the server until the depot's root
-/// [`ShutdownHandle`](depot::ShutdownHandle) is cancelled.
+/// Runs the server until the depot's root cancellation token is cancelled.
 ///
 /// The global singletons come first: the logger is built from
 /// `config.logger` and the event bus from `config.event`, because the
@@ -188,9 +187,9 @@ An extensible, light-weight network server software.
 
   // The depot's root token: cancelling it stops every task at once, which
   // is exactly what every shutdown path below does.
-  let shutdown_handle = depot.shutdown_handle();
+  let shutdown = depot.cancellation_token();
 
-  let shutdown = shutdown_handle.clone();
+  let shutdown_token = shutdown.clone();
   tokio::spawn(async move {
     depot::wait_for_termination().await;
     if let Some(bus) = event::Dispatcher::try_get_instance()
@@ -207,7 +206,7 @@ An extensible, light-weight network server software.
         error
       );
     }
-    shutdown.shutdown();
+    shutdown_token.cancel();
 
     // The shutdown is underway: consume every subsequent signal
     // without acting on it, so it neither interrupts the drain nor
