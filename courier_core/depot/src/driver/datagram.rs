@@ -7,6 +7,7 @@
 //! its own condition so a paused read cannot hide the other branches.
 
 use std::{
+  collections::VecDeque,
   future::Future,
   io::{self, ErrorKind},
   net::SocketAddr,
@@ -70,6 +71,47 @@ enum Flow {
   Stop,
 }
 
+/// Outcome of one non-blocking attempt to drain the pending datagram queue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Drain {
+  /// Every queued datagram was sent or discarded.
+  Drained,
+  /// The transport refused the front datagram with `WouldBlock`.
+  WouldBlock,
+}
+
+/// The complete datagrams waiting for the socket to accept them.
+///
+/// A datagram is removed only after the transport accepted all of it (or
+/// reported a permanent failure), so message boundaries are never split.
+/// The watermarks bound how much output can accumulate while reads continue.
+struct Pending {
+  queue: VecDeque<(SocketAddr, Payload)>,
+  bytes: usize,
+  low_watermark: usize,
+  high_watermark: usize,
+}
+
+impl Pending {
+  fn new(output_size: usize) -> Self {
+    let low_watermark = output_size / 5;
+    let high_watermark = (output_size - low_watermark).max(1);
+
+    Self { queue: VecDeque::new(), bytes: 0, low_watermark, high_watermark }
+  }
+
+  fn clear(&mut self) {
+    self.queue.clear();
+    self.bytes = 0;
+  }
+
+  fn pop_front(&mut self) {
+    if let Some((_, payload)) = self.queue.pop_front() {
+      self.bytes -= payload.len();
+    }
+  }
+}
+
 /// The one thing that woke the driver for this iteration.
 enum Wake<C, E> {
   Message {
@@ -77,6 +119,10 @@ enum Wake<C, E> {
     len: usize,
   },
   Failed(io::Error),
+  /// The transport reported that it can accept datagrams again.
+  Writable,
+  /// Waiting for send readiness failed.
+  WriteFailed(io::Error),
   Timer(TimerId),
   Command(Option<C>),
   /// The protocol is still working; any output it produced has been collected.
@@ -142,10 +188,10 @@ impl<P: DatagramProtocol> Proto<P> {
     self.state.poll(&mut context, waker)
   }
 
-  fn collect_output(
-    &mut self, pending: &mut Vec<(SocketAddr, Payload)>,
-  ) -> usize {
-    self.output.take_bytes_into(pending)
+  fn collect_output(&mut self, pending: &mut Pending) -> usize {
+    let len = self.output.take_bytes_into(&mut pending.queue);
+    pending.bytes += len;
+    len
   }
 }
 
@@ -155,7 +201,7 @@ struct DatagramDriver<P: DatagramProtocol, T: DatagramTransport> {
   transport: T,
   proto: Proto<P>,
   buf: BytesMut,
-  pending: Vec<(SocketAddr, Payload)>,
+  pending: Pending,
   timers: TimerSet,
   sleep: Option<Pin<Box<Sleep>>>,
   sleep_for: Option<(Instant, TimerId)>,
@@ -163,6 +209,11 @@ struct DatagramDriver<P: DatagramProtocol, T: DatagramTransport> {
   spawner: TokioSpawner,
   /// The protocol asked to stop reading (flow control, ...).
   input_paused: bool,
+  /// Queued output crossed the high watermark; stop reading and producing.
+  output_blocked: bool,
+  /// The last non-blocking send hit `WouldBlock`; retry only after the
+  /// transport reports writable again.
+  write_blocked: bool,
   /// The socket reached a terminal state.
   transport_done: bool,
   /// `Input::Closed` has been delivered; it is always the last event.
@@ -181,7 +232,7 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
       proto: Proto::new(protocol, local),
       // Sized for the largest UDP payload, so a datagram is never truncated.
       buf: BytesMut::zeroed(P::INPUT_SIZE.max(1)),
-      pending: Vec::new(),
+      pending: Pending::new(P::OUTPUT_SIZE),
       timers: TimerSet::new(),
       // A `Sleep` is created only when a timer is first armed, then reused
       // and re-armed when the earliest deadline changes.
@@ -190,6 +241,8 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
       commands: CommandCell::new(),
       spawner: TokioSpawner,
       input_paused: false,
+      output_blocked: false,
+      write_blocked: false,
       transport_done: false,
       closed_delivered: false,
       protocol_ready: false,
@@ -225,6 +278,19 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
 
     let flow = match self.next_event(shutdown_wait).await {
       Wake::Shutdown => Flow::Stop,
+      Wake::Writable => {
+        self.write_blocked = false;
+        Flow::Continue
+      },
+      Wake::WriteFailed(e) => {
+        error!(
+          "An unrecoverable error occurred when waiting to send a datagram: {}",
+          e
+        );
+
+        self.mark_transport_done();
+        self.feed(Input::Closed(close::CloseReason::TransportError))
+      },
       Wake::ProtocolPending => Flow::Continue,
       Wake::ProtocolReady => {
         self.protocol_ready = true;
@@ -303,20 +369,28 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
         sleep,
         commands,
         input_paused,
+        output_blocked,
+        write_blocked,
         transport_done,
         closed_delivered,
         protocol_ready,
         ..
       } = self;
+      let transport = &*transport;
 
-      let can_read = !*input_paused && !*transport_done;
-      let can_poll = !*closed_delivered && !*protocol_ready;
+      let can_read = !*input_paused && !*output_blocked && !*transport_done;
+      let can_poll = !*closed_delivered && !*protocol_ready && !*output_blocked;
+      let can_write = *write_blocked && !*transport_done;
       let can_command = commands.is_active();
 
       let wake = tokio::select! {
         result = transport.recv_from(buf), if can_read => match result {
           Ok((len, peer)) => Wake::Message { peer, len },
           Err(e) => Wake::Failed(e),
+        },
+        result = transport.writable(), if can_write => match result {
+          Ok(()) => Wake::Writable,
+          Err(e) => Wake::WriteFailed(e),
         },
         wake = std::future::poll_fn(|cx| {
           if can_command {
@@ -367,7 +441,9 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
       };
 
       match wake {
-        Wake::Failed(e) if is_retryable(&e) => continue,
+        Wake::Failed(e) | Wake::WriteFailed(e) if is_retryable(&e) => {
+          continue;
+        },
         wake => return wake,
       }
     }
@@ -379,7 +455,7 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
       return Flow::Stop;
     }
 
-    self.send().await;
+    self.try_send();
 
     if self.transport_done {
       return Flow::Stop;
@@ -407,7 +483,7 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
 
         // A graceful close still sends whatever the protocol produced while
         // handling `Closed`; an abort drops it.
-        self.send().await;
+        self.drain_pending().await;
 
         Flow::Stop
       },
@@ -419,6 +495,8 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
         }
 
         self.pending.clear();
+        self.write_blocked = false;
+        self.output_blocked = false;
 
         Flow::Stop
       },
@@ -474,15 +552,536 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
     close
   }
 
-  /// Sends every queued datagram to the peer it was addressed to.
-  ///
-  /// A send failure only affects the datagram it happened on, so it is logged
-  /// and the loop moves on to the next one.
-  async fn send(&mut self) {
-    for (peer, payload) in std::mem::take(&mut self.pending) {
-      if let Err(e) = self.transport.send_to(&payload, peer).await {
-        error!("An error occurred when sending a datagram to {}: {}", peer, e);
+  /// Tries to drain the queue without waiting for the socket.
+  fn try_send(&mut self) {
+    if !self.write_blocked {
+      match self.drain_ready() {
+        Drain::Drained => self.write_blocked = false,
+        Drain::WouldBlock => self.write_blocked = true,
       }
     }
+
+    self.refresh_output_blocked();
+  }
+
+  /// Sends complete datagrams until the queue is empty or the socket blocks.
+  ///
+  /// A failure only affects the datagram it happened on. Partial sends are
+  /// errors too: a datagram is never split or resumed as a second message.
+  fn drain_ready(&mut self) -> Drain {
+    loop {
+      let Some((peer, payload)) = self.pending.queue.front() else {
+        return Drain::Drained;
+      };
+      let peer = *peer;
+      let len = payload.len();
+      let result = self.transport.try_send_to(payload, peer);
+
+      match result {
+        Ok(n) if n == len => self.pending.pop_front(),
+        Ok(n) => {
+          error!(
+            "A datagram of {} bytes to {} was only partially sent: {} bytes",
+            len, peer, n
+          );
+          self.pending.pop_front();
+        },
+        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+          return Drain::WouldBlock;
+        },
+        Err(e) => {
+          error!(
+            "An error occurred when sending a datagram to {}: {}",
+            peer, e
+          );
+          self.pending.pop_front();
+        },
+      }
+    }
+  }
+
+  /// Updates the output backpressure flag from the queued byte count.
+  fn refresh_output_blocked(&mut self) {
+    self.output_blocked = if self.pending.bytes >= self.pending.high_watermark {
+      true
+    } else if self.pending.bytes <= self.pending.low_watermark {
+      false
+    } else {
+      self.output_blocked
+    };
+  }
+
+  /// Sends every queued datagram, waiting for writability only when needed.
+  ///
+  /// This is used during a graceful close, after reads and timers have been
+  /// shut down.
+  async fn drain_pending(&mut self) {
+    loop {
+      match self.drain_ready() {
+        Drain::Drained => break,
+        Drain::WouldBlock => match self.transport.writable().await {
+          Ok(()) => {},
+          Err(e) if is_retryable(&e) => {},
+          Err(e) => {
+            error!(
+              "An unrecoverable error occurred when waiting to send datagrams: {}",
+              e
+            );
+            break;
+          },
+        },
+      }
+    }
+
+    self.pending.clear();
+    self.write_blocked = false;
+    self.output_blocked = false;
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::{
+    collections::VecDeque,
+    io::{self, ErrorKind},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{
+      Arc, Mutex,
+      atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+  };
+
+  use network::transport::{DatagramTransport, Transport};
+  use protocol::{
+    Payload, Protocol, TimerId,
+    datagram::{
+      Context as ProtoContext, DatagramProtocol, Input, close::CloseMode,
+    },
+  };
+  use sync::CancellationToken;
+  use tokio::sync::{mpsc, watch};
+
+  use super::drive_datagram;
+
+  fn local_addr() -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4000)
+  }
+
+  fn peer() -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5000)
+  }
+
+  enum Fault {
+    Error(ErrorKind),
+    Partial(usize),
+  }
+
+  #[derive(Default)]
+  struct FakeState {
+    sent: Vec<(SocketAddr, Vec<u8>)>,
+    attempts: usize,
+    faults: VecDeque<Fault>,
+  }
+
+  /// A transport whose send readiness and failures are controlled by the test.
+  struct FakeTransport {
+    ready: watch::Receiver<bool>,
+    recv: tokio::sync::Mutex<mpsc::UnboundedReceiver<(Vec<u8>, SocketAddr)>>,
+    state: Arc<Mutex<FakeState>>,
+  }
+
+  #[derive(Clone)]
+  struct FakeControl {
+    ready: watch::Sender<bool>,
+    recv: mpsc::UnboundedSender<(Vec<u8>, SocketAddr)>,
+    state: Arc<Mutex<FakeState>>,
+  }
+
+  fn fake_transport(ready: bool) -> (FakeTransport, FakeControl) {
+    let (ready_tx, ready_rx) = watch::channel(ready);
+    let (recv_tx, recv_rx) = mpsc::unbounded_channel();
+    let state = Arc::new(Mutex::new(FakeState::default()));
+
+    (
+      FakeTransport {
+        ready: ready_rx,
+        recv: tokio::sync::Mutex::new(recv_rx),
+        state: state.clone(),
+      },
+      FakeControl { ready: ready_tx, recv: recv_tx, state },
+    )
+  }
+
+  impl FakeControl {
+    fn set_ready(&self, ready: bool) {
+      self.ready.send_replace(ready);
+    }
+
+    fn inject(&self, payload: &[u8]) {
+      self.recv.send((payload.to_vec(), peer())).unwrap();
+    }
+
+    fn inject_fault(&self, fault: Fault) {
+      self.state.lock().unwrap().faults.push_back(fault);
+    }
+
+    fn sent(&self) -> Vec<Vec<u8>> {
+      self
+        .state
+        .lock()
+        .unwrap()
+        .sent
+        .iter()
+        .map(|(_, payload)| payload.clone())
+        .collect()
+    }
+
+    fn attempts(&self) -> usize {
+      self.state.lock().unwrap().attempts
+    }
+  }
+
+  impl Transport for FakeTransport {
+    const NAME: &'static str = "test:datagram";
+
+    fn bind(_: SocketAddr) -> io::Result<Self> {
+      Err(io::Error::new(ErrorKind::Unsupported, "fake transport"))
+    }
+
+    #[cfg(not(windows))]
+    fn bind_reuse(_: SocketAddr) -> io::Result<Self> {
+      Err(io::Error::new(ErrorKind::Unsupported, "fake transport"))
+    }
+
+    fn set_ttl(&self, _: u32) -> io::Result<()> {
+      Ok(())
+    }
+
+    fn ttl(&self) -> io::Result<u32> {
+      Ok(64)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+      Ok(local_addr())
+    }
+  }
+
+  impl DatagramTransport for FakeTransport {
+    async fn recv_from(
+      &self, buf: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr)> {
+      let (payload, peer) =
+        self.recv.lock().await.recv().await.ok_or_else(|| {
+          io::Error::new(ErrorKind::BrokenPipe, "recv closed")
+        })?;
+      buf[..payload.len()].copy_from_slice(&payload);
+      Ok((payload.len(), peer))
+    }
+
+    async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> io::Result<usize> {
+      loop {
+        self.writable().await?;
+        match self.try_send_to(buf, addr) {
+          Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+          result => return result,
+        }
+      }
+    }
+
+    fn try_send_to(&self, buf: &[u8], addr: SocketAddr) -> io::Result<usize> {
+      let mut state = self.state.lock().unwrap();
+      state.attempts += 1;
+
+      if !*self.ready.borrow() {
+        return Err(io::Error::new(ErrorKind::WouldBlock, "send blocked"));
+      }
+
+      if let Some(fault) = state.faults.pop_front() {
+        return match fault {
+          Fault::Error(kind) => Err(io::Error::new(kind, "injected fault")),
+          Fault::Partial(len) => Ok(len),
+        };
+      }
+
+      state.sent.push((addr, buf.to_vec()));
+      Ok(buf.len())
+    }
+
+    async fn writable(&self) -> io::Result<()> {
+      let mut ready = self.ready.clone();
+
+      loop {
+        if *ready.borrow_and_update() {
+          return Ok(());
+        }
+        if ready.changed().await.is_err() {
+          return Err(io::Error::new(ErrorKind::BrokenPipe, "closed"));
+        }
+      }
+    }
+  }
+
+  async fn wait_until(condition: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+      while !condition() {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+      }
+    })
+    .await
+    .expect("condition was not met in time");
+  }
+
+  fn spawn_driver<P: DatagramProtocol>(
+    protocol: P, transport: FakeTransport,
+  ) -> (tokio::task::JoinHandle<()>, CancellationToken) {
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let task = tokio::spawn(async move {
+      drive_datagram(protocol, token, transport).await;
+    });
+    (task, shutdown)
+  }
+
+  async fn stop_driver(
+    shutdown: CancellationToken, task: tokio::task::JoinHandle<()>,
+  ) {
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+  }
+
+  struct GateProto {
+    observed: Arc<AtomicUsize>,
+  }
+
+  impl Protocol for GateProto {
+    type Command = ();
+    type Error = io::Error;
+    const NAME: &'static str = "test:gate";
+  }
+
+  impl DatagramProtocol for GateProto {
+    const INPUT_SIZE: usize = 1024;
+    const OUTPUT_SIZE: usize = 1024;
+
+    fn step(
+      &mut self, ctx: &mut ProtoContext<'_, Self::Command>,
+      input: Input<Self::Command>,
+    ) -> Result<(), Self::Error> {
+      match input {
+        Input::Opened => {
+          let _ = ctx.write_bytes(peer(), Payload::from_static(b"first"));
+          let _ = ctx.write_bytes(peer(), Payload::from_static(b"second"));
+        },
+        Input::Message { peer: from, payload } => {
+          self.observed.fetch_add(1, Ordering::SeqCst);
+          let _ = ctx.write_bytes(from, payload);
+        },
+        _ => {},
+      }
+      Ok(())
+    }
+  }
+
+  #[tokio::test]
+  async fn blocked_send_still_receives_and_queues_in_order() {
+    let observed = Arc::new(AtomicUsize::new(0));
+    let (transport, control) = fake_transport(false);
+    let (task, shutdown) =
+      spawn_driver(GateProto { observed: observed.clone() }, transport);
+
+    wait_until(|| control.attempts() >= 1).await;
+    assert_eq!(control.attempts(), 1);
+    assert!(control.sent().is_empty());
+
+    control.inject(b"reply");
+    wait_until(|| observed.load(Ordering::SeqCst) == 1).await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(control.sent().is_empty());
+    assert_eq!(control.attempts(), 1);
+
+    control.set_ready(true);
+    wait_until(|| control.sent().len() == 3).await;
+    assert_eq!(
+      control.sent(),
+      vec![b"first".to_vec(), b"second".to_vec(), b"reply".to_vec()]
+    );
+    assert!(!task.is_finished());
+
+    stop_driver(shutdown, task).await;
+  }
+
+  struct EchoProto {
+    observed: Arc<AtomicUsize>,
+  }
+
+  impl Protocol for EchoProto {
+    type Command = ();
+    type Error = io::Error;
+    const NAME: &'static str = "test:echo";
+  }
+
+  impl DatagramProtocol for EchoProto {
+    const INPUT_SIZE: usize = 1024;
+    const OUTPUT_SIZE: usize = 100;
+
+    fn step(
+      &mut self, ctx: &mut ProtoContext<'_, Self::Command>,
+      input: Input<Self::Command>,
+    ) -> Result<(), Self::Error> {
+      if let Input::Message { peer: from, payload } = input {
+        self.observed.fetch_add(1, Ordering::SeqCst);
+        let _ = ctx.write_bytes(from, payload);
+      }
+      Ok(())
+    }
+  }
+
+  #[tokio::test]
+  async fn blocked_output_applies_backpressure_to_reads() {
+    let observed = Arc::new(AtomicUsize::new(0));
+    let (transport, control) = fake_transport(false);
+    let (task, shutdown) =
+      spawn_driver(EchoProto { observed: observed.clone() }, transport);
+    let payloads: Vec<Vec<u8>> =
+      (0..4).map(|index| vec![b'a' + index as u8; 30]).collect();
+
+    for payload in &payloads {
+      control.inject(payload);
+    }
+
+    wait_until(|| observed.load(Ordering::SeqCst) == 3).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(observed.load(Ordering::SeqCst), 3);
+    assert!(control.sent().is_empty());
+
+    control.set_ready(true);
+    wait_until(|| control.sent().len() == 4).await;
+    assert_eq!(control.sent(), payloads);
+    assert_eq!(observed.load(Ordering::SeqCst), 4);
+    assert!(!task.is_finished());
+
+    stop_driver(shutdown, task).await;
+  }
+
+  struct GracefulProto {
+    closed: Arc<AtomicUsize>,
+  }
+
+  impl Protocol for GracefulProto {
+    type Command = ();
+    type Error = io::Error;
+    const NAME: &'static str = "test:graceful";
+  }
+
+  impl DatagramProtocol for GracefulProto {
+    const INPUT_SIZE: usize = 1024;
+    const OUTPUT_SIZE: usize = 1024;
+
+    fn step(
+      &mut self, ctx: &mut ProtoContext<'_, Self::Command>,
+      input: Input<Self::Command>,
+    ) -> Result<(), Self::Error> {
+      match input {
+        Input::Opened => {
+          let _ = ctx.write_bytes(peer(), Payload::from_static(b"one"));
+          let _ = ctx.write_bytes(peer(), Payload::from_static(b"two"));
+          ctx.arm_timer(TimerId(1), ctx.now() + Duration::from_millis(10));
+        },
+        Input::Timer(TimerId(1)) => {
+          ctx.close(CloseMode::Graceful);
+        },
+        Input::Closed(_) => {
+          self.closed.fetch_add(1, Ordering::SeqCst);
+          let _ = ctx.write_bytes(peer(), Payload::from_static(b"gone"));
+        },
+        _ => {},
+      }
+      Ok(())
+    }
+  }
+
+  #[tokio::test]
+  async fn graceful_close_drains_after_socket_becomes_writable() {
+    let closed = Arc::new(AtomicUsize::new(0));
+    let (transport, control) = fake_transport(false);
+    let (task, shutdown) =
+      spawn_driver(GracefulProto { closed: closed.clone() }, transport);
+
+    wait_until(|| control.attempts() >= 1).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(closed.load(Ordering::SeqCst), 1);
+    assert!(control.sent().is_empty());
+    assert!(!task.is_finished());
+
+    control.set_ready(true);
+    tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+    assert_eq!(
+      control.sent(),
+      vec![b"one".to_vec(), b"two".to_vec(), b"gone".to_vec()]
+    );
+
+    shutdown.cancel();
+  }
+
+  struct FaultProto {
+    observed: Arc<AtomicUsize>,
+  }
+
+  impl Protocol for FaultProto {
+    type Command = ();
+    type Error = io::Error;
+    const NAME: &'static str = "test:fault";
+  }
+
+  impl DatagramProtocol for FaultProto {
+    const INPUT_SIZE: usize = 1024;
+    const OUTPUT_SIZE: usize = 1024;
+
+    fn step(
+      &mut self, ctx: &mut ProtoContext<'_, Self::Command>,
+      input: Input<Self::Command>,
+    ) -> Result<(), Self::Error> {
+      match input {
+        Input::Opened => {
+          let _ = ctx.write_bytes(peer(), Payload::from_static(b"retry"));
+          let _ = ctx.write_bytes(peer(), Payload::from_static(b"fault"));
+          let _ = ctx.write_bytes(peer(), Payload::from_static(b"partial"));
+          let _ = ctx.write_bytes(peer(), Payload::from_static(b"last"));
+        },
+        Input::Message { peer: from, payload } => {
+          self.observed.fetch_add(1, Ordering::SeqCst);
+          let _ = ctx.write_bytes(from, payload);
+        },
+        _ => {},
+      }
+      Ok(())
+    }
+  }
+
+  #[tokio::test]
+  async fn send_faults_drop_only_the_affected_datagram() {
+    let observed = Arc::new(AtomicUsize::new(0));
+    let (transport, control) = fake_transport(true);
+    control.inject_fault(Fault::Error(ErrorKind::PermissionDenied));
+    control.inject_fault(Fault::Partial(2));
+    let (task, shutdown) =
+      spawn_driver(FaultProto { observed: observed.clone() }, transport);
+
+    wait_until(|| control.sent().len() == 2).await;
+    assert_eq!(control.sent(), vec![b"partial".to_vec(), b"last".to_vec()]);
+
+    control.inject_fault(Fault::Error(ErrorKind::Interrupted));
+    control.inject(b"after");
+    wait_until(|| observed.load(Ordering::SeqCst) == 1).await;
+    wait_until(|| control.sent().len() == 3).await;
+    assert_eq!(
+      control.sent(),
+      vec![b"partial".to_vec(), b"last".to_vec(), b"after".to_vec()]
+    );
+    assert!(!task.is_finished());
+
+    stop_driver(shutdown, task).await;
   }
 }

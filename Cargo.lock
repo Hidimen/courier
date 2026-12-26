@@ -495,6 +495,7 @@ dependencies = [
  "network",
  "pprof",
  "protocol",
+ "socket2",
  "sync",
  "thiserror 2.0.21",
  "tokio",

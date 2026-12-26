@@ -1,15 +1,22 @@
-//! Benchmarks the datagram driver against a raw Tokio UDP echo loop.
+//! Benchmarks datagram driver overhead against a raw Tokio UDP echo loop.
 //!
 //! Run with `cargo bench -p depot --bench datagram_overhead`.
 //!
-//! The benchmark measures single-client ping-pong latency, concurrent
-//! sequential request/response throughput, and profiles the framework server
-//! with `pprof`. The flamegraph is written to
-//! `target/pprof/datagram_overhead_server.svg`.
+//! The benchmark measures:
+//!
+//! - single-client sequential ping-pong latency for a plain echo protocol and
+//!   a framed echo protocol with parsing and per-peer state;
+//! - concurrent sequential request/response throughput for both protocols;
+//! - a server-side flamegraph with `pprof`, written to
+//!   `target/pprof/datagram_overhead_server.svg`.
+//!
+//! For blocked-write responsiveness, see `datagram_backpressure`.
 
 use std::{
+  collections::HashMap,
   io,
   net::{SocketAddr, UdpSocket as StdUdpSocket},
+  ops::Range,
   path::PathBuf,
   sync::mpsc,
   thread,
@@ -24,33 +31,45 @@ use protocol::{
 };
 use tokio::net::UdpSocket;
 
-const PAYLOADS: [usize; 3] = [32, 1024, 8192];
-const CLIENT_COUNTS: [usize; 3] = [1, 16, 64];
-const REQUESTS_PER_CLIENT: u64 = 5_000;
+const ECHO_PAYLOAD_SIZES: [usize; 3] = [32, 1024, 8192];
+const ECHO_CLIENT_COUNTS: [usize; 3] = [1, 16, 64];
+const ECHO_REQUESTS_PER_CLIENT: u64 = 5_000;
 const WARMUP_REQUESTS: u64 = 1_000;
+
+const FRAMED_ECHO_BODY_SIZES: [usize; 2] = [32, 1024];
+const FRAMED_ECHO_CLIENT_COUNTS: [usize; 3] = [1, 16, 64];
+const FRAMED_ECHO_REQUESTS_PER_CLIENT: u64 = 5_000;
+const FRAMED_ECHO_HEADER: &[u8] = b"COURIER-H";
+const FRAMED_ECHO_TRAILER: &[u8] = b"END";
+const FRAMED_ECHO_SEQ_LEN: usize = 8;
+
 const LATENCY_ROUNDS: usize = 5;
 const LOAD_DURATION: Duration = Duration::from_millis(500);
 const LOAD_ROUNDS: usize = 3;
-const REQUEST_TIMEOUT: Duration = Duration::from_millis(200);
+const REQUEST_TIMEOUT_DURATION: Duration = Duration::from_millis(200);
+
 const PROFILE_DURATION: Duration = Duration::from_secs(4);
-const PROFILE_CLIENTS: usize = 64;
-const PROFILE_PAYLOAD: usize = 32;
-const HEAVY_REQUESTS_PER_CLIENT: u64 = 5_000;
-const HEAVY_HEADER: &[u8] = b"COURIER-H";
-const HEAVY_TRAILER: &[u8] = b"END";
+const PROFILE_CLIENT_COUNT: usize = 64;
+const PROFILE_PAYLOAD_SIZE: usize = 32;
+const PROFILE_OUTPUT_FILE: &str = "datagram_overhead_server.svg";
 
-struct BenchDatagram;
+const SERVER_WORKER_THREADS: usize = 2;
+const CLIENT_WORKER_THREADS: usize = 4;
+const DATAGRAM_BUFFER_SIZE: usize = 64 * 1024;
 
-impl Protocol for BenchDatagram {
+/// A minimal echo protocol: writes every received payload back verbatim.
+struct EchoProtocol;
+
+impl Protocol for EchoProtocol {
   type Command = ();
   type Error = io::Error;
 
-  const NAME: &'static str = "bench:datagram";
+  const NAME: &'static str = "bench:datagram-echo";
 }
 
-impl DatagramProtocol for BenchDatagram {
-  const INPUT_SIZE: usize = 64 * 1024;
-  const OUTPUT_SIZE: usize = 64 * 1024;
+impl DatagramProtocol for EchoProtocol {
+  const INPUT_SIZE: usize = DATAGRAM_BUFFER_SIZE;
+  const OUTPUT_SIZE: usize = DATAGRAM_BUFFER_SIZE;
 
   fn step(
     &mut self, ctx: &mut Context<'_, Self::Command>,
@@ -64,88 +83,129 @@ impl DatagramProtocol for BenchDatagram {
   }
 }
 
-struct BenchDatagramProvider;
+struct EchoProvider;
 
-impl DatagramProvider for BenchDatagramProvider {
+impl DatagramProvider for EchoProvider {
   type Transport = UdpTransport;
-  type Protocol = BenchDatagram;
+  type Protocol = EchoProtocol;
 
   fn protocol(&self) -> Self::Protocol {
-    BenchDatagram
+    EchoProtocol
   }
 }
 
-/// A heavier datagram protocol: it parses a small header/trailer frame,
-/// validates a sequence-like tag, updates per-peer state and echoes the body.
-/// It approximates a request/response protocol with parsing and state instead
-/// of a pure byte echo.
-struct BenchHeavy {
-  last_seq: std::collections::HashMap<SocketAddr, u64>,
-  seen: u64,
+/// Parses a framed echo request and returns its sequence number and body range.
+fn parse_framed_echo_packet(payload: &[u8]) -> Option<(u64, Range<usize>)> {
+  let header_len = FRAMED_ECHO_HEADER.len();
+  let trailer_len = FRAMED_ECHO_TRAILER.len();
+  let min_len = header_len + FRAMED_ECHO_SEQ_LEN + trailer_len;
+  if payload.len() < min_len {
+    return None;
+  }
+
+  if !payload.starts_with(FRAMED_ECHO_HEADER)
+    || !payload.ends_with(FRAMED_ECHO_TRAILER)
+  {
+    return None;
+  }
+
+  let seq_bytes: [u8; FRAMED_ECHO_SEQ_LEN] =
+    payload[header_len..header_len + FRAMED_ECHO_SEQ_LEN].try_into().ok()?;
+  let seq = u64::from_le_bytes(seq_bytes);
+  let body_start = header_len + FRAMED_ECHO_SEQ_LEN;
+  let body_end = payload.len() - trailer_len;
+  Some((seq, body_start..body_end))
 }
 
-impl BenchHeavy {
+fn framed_echo_request(seq: u64, body_size: usize) -> Vec<u8> {
+  let mut packet = Vec::with_capacity(
+    FRAMED_ECHO_HEADER.len()
+      + FRAMED_ECHO_SEQ_LEN
+      + body_size
+      + FRAMED_ECHO_TRAILER.len(),
+  );
+  packet.extend_from_slice(FRAMED_ECHO_HEADER);
+  packet.extend_from_slice(&seq.to_le_bytes());
+  packet.extend(std::iter::repeat_n(0xAB, body_size));
+  packet.extend_from_slice(FRAMED_ECHO_TRAILER);
+  packet
+}
+
+/// A framed echo protocol that validates a header, sequence number and
+/// trailer, drops duplicate sequence numbers per peer, and echoes the body.
+struct FramedEchoProtocol {
+  last_seq: HashMap<SocketAddr, u64>,
+}
+
+impl FramedEchoProtocol {
   fn new() -> Self {
-    Self { last_seq: std::collections::HashMap::new(), seen: 0 }
+    Self { last_seq: HashMap::new() }
   }
 }
 
-impl Protocol for BenchHeavy {
+impl Protocol for FramedEchoProtocol {
   type Command = ();
   type Error = io::Error;
 
-  const NAME: &'static str = "bench:datagram-heavy";
+  const NAME: &'static str = "bench:datagram-framed-echo";
 }
 
-impl DatagramProtocol for BenchHeavy {
-  const INPUT_SIZE: usize = 64 * 1024;
-  const OUTPUT_SIZE: usize = 64 * 1024;
+impl DatagramProtocol for FramedEchoProtocol {
+  const INPUT_SIZE: usize = DATAGRAM_BUFFER_SIZE;
+  const OUTPUT_SIZE: usize = DATAGRAM_BUFFER_SIZE;
 
   fn step(
     &mut self, ctx: &mut Context<'_, Self::Command>,
     input: Input<Self::Command>,
   ) -> Result<(), Self::Error> {
-    if let Input::Message { peer, payload } = input {
-      if payload.len() < HEAVY_HEADER.len() + 8 + HEAVY_TRAILER.len() {
-        return Ok(());
-      }
+    let Input::Message { peer, payload } = input else {
+      return Ok(());
+    };
 
-      if &payload[..HEAVY_HEADER.len()] != HEAVY_HEADER
-        || &payload[payload.len() - HEAVY_TRAILER.len()..] != HEAVY_TRAILER
-      {
-        return Ok(());
-      }
+    let Some((seq, body_range)) = parse_framed_echo_packet(&payload) else {
+      return Ok(());
+    };
 
-      let seq_bytes: [u8; 8] = payload
-        [HEAVY_HEADER.len()..HEAVY_HEADER.len() + 8]
-        .try_into()
-        .unwrap_or_default();
-      let seq = u64::from_le_bytes(seq_bytes);
-      if self.last_seq.get(&peer).copied() == Some(seq) {
-        return Ok(());
-      }
-      self.last_seq.insert(peer, seq);
-      self.seen += 1;
-
-      let body_start = HEAVY_HEADER.len() + 8;
-      let body_end = payload.len() - HEAVY_TRAILER.len();
-      let body = payload.slice(body_start..body_end);
-      let _ = ctx.write_bytes(peer, body);
+    if self.last_seq.get(&peer).copied() == Some(seq) {
+      return Ok(());
     }
 
+    self.last_seq.insert(peer, seq);
+    let _ = ctx.write_bytes(peer, payload.slice(body_range));
     Ok(())
   }
 }
 
-struct BenchHeavyProvider;
+struct FramedEchoProvider;
 
-impl DatagramProvider for BenchHeavyProvider {
+impl DatagramProvider for FramedEchoProvider {
   type Transport = UdpTransport;
-  type Protocol = BenchHeavy;
+  type Protocol = FramedEchoProtocol;
 
   fn protocol(&self) -> Self::Protocol {
-    BenchHeavy::new()
+    FramedEchoProtocol::new()
   }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServerRole {
+  Framework,
+  RawTokio,
+}
+
+impl ServerRole {
+  fn label(self) -> &'static str {
+    match self {
+      Self::Framework => "framework",
+      Self::RawTokio => "raw tokio",
+    }
+  }
+}
+
+#[derive(Clone, Copy)]
+enum ProtocolKind {
+  Echo,
+  FramedEcho,
 }
 
 fn free_udp_addr() -> SocketAddr {
@@ -153,21 +213,14 @@ fn free_udp_addr() -> SocketAddr {
   socket.local_addr().expect("udp local addr")
 }
 
-enum ServerKind {
-  Raw,
-  RawHeavy,
-  Framework,
-  Heavy,
-}
-
-async fn run_depot<P: DatagramProvider>(
+async fn run_framework_server<P: DatagramProvider>(
   addr: SocketAddr, ready_tx: mpsc::Sender<()>,
   stop_rx: tokio::sync::oneshot::Receiver<()>, provider: P,
 ) {
   let mut config = Config::default();
   config.metrics.enabled = false;
   let mut depot = Depot::new(PathBuf::from("./"), &config).expect("depot");
-  depot.run_datagram(addr, provider).expect("bind framework datagram server");
+  depot.run_datagram(addr, provider).expect("bind framework server");
   ready_tx.send(()).expect("signal framework server ready");
 
   let _ = stop_rx.await;
@@ -175,98 +228,88 @@ async fn run_depot<P: DatagramProvider>(
   depot.wait().await;
 }
 
-struct Server {
+async fn serve_raw_echo(
+  addr: SocketAddr, ready_tx: mpsc::Sender<()>,
+  mut stop_rx: tokio::sync::oneshot::Receiver<()>,
+) {
+  let socket = UdpSocket::bind(addr).await.expect("bind raw echo server");
+  ready_tx.send(()).expect("signal raw echo server ready");
+  let mut buf = vec![0u8; DATAGRAM_BUFFER_SIZE];
+
+  loop {
+    tokio::select! {
+      _ = &mut stop_rx => break,
+      result = socket.recv_from(&mut buf) => {
+        let Ok((len, peer)) = result else { break };
+        let _ = socket.send_to(&buf[..len], peer).await;
+      },
+    }
+  }
+}
+
+async fn serve_raw_framed_echo(
+  addr: SocketAddr, ready_tx: mpsc::Sender<()>,
+  mut stop_rx: tokio::sync::oneshot::Receiver<()>,
+) {
+  let socket =
+    UdpSocket::bind(addr).await.expect("bind raw framed echo server");
+  ready_tx.send(()).expect("signal raw framed echo server ready");
+  let mut buf = vec![0u8; DATAGRAM_BUFFER_SIZE];
+  let mut last_seq = HashMap::new();
+
+  loop {
+    tokio::select! {
+      _ = &mut stop_rx => break,
+      result = socket.recv_from(&mut buf) => {
+        let Ok((len, peer)) = result else { break };
+        let payload = &buf[..len];
+        let Some((seq, body_range)) = parse_framed_echo_packet(payload) else {
+          continue;
+        };
+        if last_seq.get(&peer).copied() == Some(seq) {
+          continue;
+        }
+        last_seq.insert(peer, seq);
+        let _ = socket.send_to(&payload[body_range], peer).await;
+      },
+    }
+  }
+}
+
+struct BenchServer {
   addr: SocketAddr,
   stop: Option<tokio::sync::oneshot::Sender<()>>,
   handle: Option<thread::JoinHandle<()>>,
 }
 
-impl Server {
-  fn start(kind: ServerKind, addr: SocketAddr) -> Self {
+impl BenchServer {
+  fn start(protocol: ProtocolKind, role: ServerRole, addr: SocketAddr) -> Self {
     let (ready_tx, ready_rx) = mpsc::channel();
-    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
     let handle = thread::Builder::new()
       .name("bench-server-main".into())
       .spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
-          .worker_threads(2)
+          .worker_threads(SERVER_WORKER_THREADS)
           .thread_name("bench-server")
           .enable_all()
           .build()
           .expect("server runtime");
 
         runtime.block_on(async move {
-          match kind {
-            ServerKind::Raw => {
-              let socket =
-                UdpSocket::bind(addr).await.expect("bind raw udp server");
-              ready_tx.send(()).expect("signal raw server ready");
-
-              let mut buf = vec![0u8; 64 * 1024];
-              loop {
-                tokio::select! {
-                  _ = &mut stop_rx => break,
-                  result = socket.recv_from(&mut buf) => {
-                    let Ok((len, peer)) = result else { break };
-                    let _ = socket.send_to(&buf[..len], peer).await;
-                  },
-                }
-              }
+          match (protocol, role) {
+            (ProtocolKind::Echo, ServerRole::Framework) => {
+              run_framework_server(addr, ready_tx, stop_rx, EchoProvider).await;
             },
-            ServerKind::RawHeavy => {
-              let socket =
-                UdpSocket::bind(addr).await.expect("bind raw heavy server");
-              ready_tx.send(()).expect("signal raw heavy server ready");
-
-              let mut buf = vec![0u8; 64 * 1024];
-              let mut last_seq = std::collections::HashMap::new();
-              loop {
-                tokio::select! {
-                  _ = &mut stop_rx => break,
-                  result = socket.recv_from(&mut buf) => {
-                    let Ok((len, peer)) = result else { break };
-                    let payload = &buf[..len];
-                    if payload.len() < HEAVY_HEADER.len() + 8 + HEAVY_TRAILER.len() {
-                      continue;
-                    }
-                    if &payload[..HEAVY_HEADER.len()] != HEAVY_HEADER
-                      || &payload[len - HEAVY_TRAILER.len()..] != HEAVY_TRAILER
-                    {
-                      continue;
-                    }
-                    let seq = u64::from_le_bytes(
-                      payload[HEAVY_HEADER.len()..HEAVY_HEADER.len() + 8]
-                        .try_into()
-                        .unwrap_or_default(),
-                    );
-                    if last_seq.get(&peer).copied() == Some(seq) {
-                      continue;
-                    }
-                    last_seq.insert(peer, seq);
-                    let body_start = HEAVY_HEADER.len() + 8;
-                    let body_end = len - HEAVY_TRAILER.len();
-                    let _ = socket.send_to(&payload[body_start..body_end], peer).await;
-                  },
-                }
-              }
+            (ProtocolKind::Echo, ServerRole::RawTokio) => {
+              serve_raw_echo(addr, ready_tx, stop_rx).await;
             },
-            ServerKind::Framework => {
-              run_depot::<BenchDatagramProvider>(
-                addr,
-                ready_tx,
-                stop_rx,
-                BenchDatagramProvider,
-              )
-              .await;
+            (ProtocolKind::FramedEcho, ServerRole::Framework) => {
+              run_framework_server(addr, ready_tx, stop_rx, FramedEchoProvider)
+                .await;
             },
-            ServerKind::Heavy => {
-              run_depot::<BenchHeavyProvider>(
-                addr,
-                ready_tx,
-                stop_rx,
-                BenchHeavyProvider,
-              )
-              .await;
+            (ProtocolKind::FramedEcho, ServerRole::RawTokio) => {
+              serve_raw_framed_echo(addr, ready_tx, stop_rx).await;
             },
           }
         });
@@ -274,7 +317,6 @@ impl Server {
       .expect("server thread");
 
     ready_rx.recv().expect("wait for server ready");
-
     Self { addr, stop: Some(stop_tx), handle: Some(handle) }
   }
 
@@ -289,54 +331,35 @@ impl Server {
   }
 }
 
-impl Drop for Server {
+impl Drop for BenchServer {
   fn drop(&mut self) {
     self.stop();
   }
 }
 
-async fn ping_pong(
-  addr: SocketAddr, requests: u64, payload_size: usize,
-) -> (Duration, u64) {
-  let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
-  socket.connect(addr).await.expect("connect client");
-  let request = vec![0xAB; payload_size];
-  let mut response = vec![0u8; payload_size];
-  let mut completed = 0u64;
+/// Runs each round once per role, alternating which role goes first.
+fn run_alternating_rounds<T>(
+  rounds: usize, mut run: impl FnMut(ServerRole) -> T,
+) -> (Vec<T>, Vec<T>) {
+  let mut framework_samples = Vec::with_capacity(rounds);
+  let mut raw_tokio_samples = Vec::with_capacity(rounds);
 
-  let start = Instant::now();
-  for _ in 0..requests {
-    if socket.send(&request).await.is_err() {
-      break;
-    }
-
-    match tokio::time::timeout(REQUEST_TIMEOUT, socket.recv(&mut response))
-      .await
-    {
-      Ok(Ok(n)) if n == payload_size => completed += 1,
-      _ => break,
+  for round in 0..rounds {
+    let order = if round % 2 == 0 {
+      [ServerRole::Framework, ServerRole::RawTokio]
+    } else {
+      [ServerRole::RawTokio, ServerRole::Framework]
+    };
+    for role in order {
+      let sample = run(role);
+      match role {
+        ServerRole::Framework => framework_samples.push(sample),
+        ServerRole::RawTokio => raw_tokio_samples.push(sample),
+      }
     }
   }
 
-  (start.elapsed(), completed)
-}
-
-fn measure_ping_pong(
-  addr: SocketAddr, requests: u64, payload_size: usize,
-) -> f64 {
-  let runtime = tokio::runtime::Builder::new_current_thread()
-    .enable_all()
-    .build()
-    .expect("client runtime");
-
-  runtime.block_on(ping_pong(addr, WARMUP_REQUESTS, payload_size));
-  let (elapsed, completed) =
-    runtime.block_on(ping_pong(addr, requests, payload_size));
-  if completed == 0 {
-    return f64::INFINITY;
-  }
-
-  elapsed.as_secs_f64() * 1e6 / completed as f64
+  (framework_samples, raw_tokio_samples)
 }
 
 fn median(values: &mut [f64]) -> f64 {
@@ -344,62 +367,56 @@ fn median(values: &mut [f64]) -> f64 {
   values[values.len() / 2]
 }
 
-fn bench_ping_pong_pair(
-  framework_addr: SocketAddr, raw_addr: SocketAddr, payload_size: usize,
-) -> (f64, f64) {
-  let mut framework_samples = Vec::with_capacity(LATENCY_ROUNDS);
-  let mut raw_samples = Vec::with_capacity(LATENCY_ROUNDS);
-
-  for round in 0..LATENCY_ROUNDS {
-    if round % 2 == 0 {
-      framework_samples.push(measure_ping_pong(
-        framework_addr,
-        REQUESTS_PER_CLIENT,
-        payload_size,
-      ));
-      raw_samples.push(measure_ping_pong(
-        raw_addr,
-        REQUESTS_PER_CLIENT,
-        payload_size,
-      ));
-    } else {
-      raw_samples.push(measure_ping_pong(
-        raw_addr,
-        REQUESTS_PER_CLIENT,
-        payload_size,
-      ));
-      framework_samples.push(measure_ping_pong(
-        framework_addr,
-        REQUESTS_PER_CLIENT,
-        payload_size,
-      ));
-    }
-  }
-
-  let framework = median(&mut framework_samples);
-  let raw = median(&mut raw_samples);
-
+fn print_latency_summary(
+  benchmark: &str, payload_label: &str, payload_size: usize, framework: f64,
+  raw_tokio: f64,
+) {
+  println!("{benchmark} ping-pong ({payload_label}={payload_size}B):");
   println!(
-    "framework  payload={payload_size:>5}B median {framework:>8.2} us/req \
-     ({:>10.0} req/s)",
-    1e6 / framework,
+    "  {:<10} {:>8.2} us/req ({:>10.0} req/s)",
+    ServerRole::Framework.label(),
+    framework,
+    1e6 / framework
   );
   println!(
-    "raw tokio  payload={payload_size:>5}B median {raw:>8.2} us/req \
-     ({:>10.0} req/s)",
-    1e6 / raw,
+    "  {:<10} {:>8.2} us/req ({:>10.0} req/s)",
+    ServerRole::RawTokio.label(),
+    raw_tokio,
+    1e6 / raw_tokio
   );
-  println!("framework/raw latency ratio: {:.2}x", framework / raw);
-
-  (framework, raw)
+  println!(
+    "  framework/raw tokio latency ratio: {:.2}x",
+    framework / raw_tokio
+  );
 }
 
-/// Binds and connects every load client before the measurement window starts.
-///
-/// Creating a loopback UDP socket is surprisingly expensive in some
-/// environments (tens of milliseconds per socket), so binding inside the timed
-/// loop would measure socket setup instead of the server.
-async fn prepare_clients(addr: SocketAddr, clients: usize) -> Vec<UdpSocket> {
+fn print_load_summary(
+  benchmark: &str, payload_label: &str, payload_size: usize, clients: usize,
+  framework: f64, raw_tokio: f64,
+) {
+  println!(
+    "{benchmark} load median ({payload_label}={payload_size}B, \
+     clients={clients}): framework {framework:.0} req/s, raw tokio \
+     {raw_tokio:.0} req/s, ratio {:.2}x",
+    framework / raw_tokio
+  );
+}
+
+fn print_load_round(
+  benchmark: &str, payload_label: &str, payload_size: usize, clients: usize,
+  role: ServerRole, requests_per_second: f64,
+) {
+  println!(
+    "  {benchmark} {payload_label}={payload_size}B clients={clients} {:<10} \
+     {requests_per_second:>10.0} req/s {:>8.1} MB/s",
+    role.label(),
+    requests_per_second * payload_size as f64 / 1_048_576.0,
+  );
+}
+
+async fn prepare_load_clients(
+  addr: SocketAddr, clients: usize,
+) -> Vec<UdpSocket> {
   let mut sockets = Vec::with_capacity(clients);
   for _ in 0..clients {
     let socket =
@@ -410,7 +427,83 @@ async fn prepare_clients(addr: SocketAddr, clients: usize) -> Vec<UdpSocket> {
   sockets
 }
 
-async fn load_client(
+fn build_client_runtime() -> tokio::runtime::Runtime {
+  tokio::runtime::Builder::new_multi_thread()
+    .worker_threads(CLIENT_WORKER_THREADS)
+    .thread_name("bench-client")
+    .enable_all()
+    .build()
+    .expect("client runtime")
+}
+
+// ---------------------------------------------------------------------------
+// Echo benchmarks
+// ---------------------------------------------------------------------------
+
+async fn echo_ping_pong_once(
+  addr: SocketAddr, requests: u64, payload_size: usize,
+) -> (Duration, u64) {
+  let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind echo client");
+  socket.connect(addr).await.expect("connect echo client");
+  let request = vec![0xAB; payload_size];
+  let mut response = vec![0u8; payload_size];
+  let mut completed = 0u64;
+
+  let start = Instant::now();
+  for _ in 0..requests {
+    if socket.send(&request).await.is_err() {
+      break;
+    }
+
+    match tokio::time::timeout(
+      REQUEST_TIMEOUT_DURATION,
+      socket.recv(&mut response),
+    )
+    .await
+    {
+      Ok(Ok(len)) if len == payload_size => completed += 1,
+      _ => break,
+    }
+  }
+
+  (start.elapsed(), completed)
+}
+
+fn measure_echo_ping_pong(
+  addr: SocketAddr, requests: u64, payload_size: usize,
+) -> f64 {
+  let runtime = tokio::runtime::Builder::new_current_thread()
+    .enable_all()
+    .build()
+    .expect("echo client runtime");
+
+  runtime.block_on(echo_ping_pong_once(addr, WARMUP_REQUESTS, payload_size));
+  let (elapsed, completed) =
+    runtime.block_on(echo_ping_pong_once(addr, requests, payload_size));
+  if completed == 0 {
+    return f64::INFINITY;
+  }
+
+  elapsed.as_secs_f64() * 1e6 / completed as f64
+}
+
+fn run_echo_latency(
+  framework_addr: SocketAddr, raw_tokio_addr: SocketAddr, payload_size: usize,
+) {
+  let (mut framework_samples, mut raw_tokio_samples) =
+    run_alternating_rounds(LATENCY_ROUNDS, |role| {
+      let addr = match role {
+        ServerRole::Framework => framework_addr,
+        ServerRole::RawTokio => raw_tokio_addr,
+      };
+      measure_echo_ping_pong(addr, ECHO_REQUESTS_PER_CLIENT, payload_size)
+    });
+  let framework = median(&mut framework_samples);
+  let raw_tokio = median(&mut raw_tokio_samples);
+  print_latency_summary("echo", "payload", payload_size, framework, raw_tokio);
+}
+
+async fn echo_load_client(
   socket: UdpSocket, payload_size: usize, deadline: Instant,
 ) -> u64 {
   let request = vec![0xAB; payload_size];
@@ -422,10 +515,13 @@ async fn load_client(
       break;
     }
 
-    match tokio::time::timeout(REQUEST_TIMEOUT, socket.recv(&mut response))
-      .await
+    match tokio::time::timeout(
+      REQUEST_TIMEOUT_DURATION,
+      socket.recv(&mut response),
+    )
+    .await
     {
-      Ok(Ok(n)) if n == payload_size => completed += 1,
+      Ok(Ok(len)) if len == payload_size => completed += 1,
       Ok(Ok(_)) => {},
       _ => {},
     }
@@ -434,73 +530,90 @@ async fn load_client(
   completed
 }
 
-fn bench_load(
-  label: &str, addr: SocketAddr, payload_size: usize, clients: usize,
+fn measure_echo_load(
+  role: ServerRole, addr: SocketAddr, payload_size: usize, clients: usize,
 ) -> f64 {
-  let runtime = tokio::runtime::Builder::new_multi_thread()
-    .worker_threads(4)
-    .thread_name("bench-client")
-    .enable_all()
-    .build()
-    .expect("load runtime");
-
-  runtime.block_on(async {
-    let sockets = prepare_clients(addr, clients).await;
+  let runtime = build_client_runtime();
+  let requests_per_second = runtime.block_on(async {
+    let sockets = prepare_load_clients(addr, clients).await;
     let deadline = Instant::now() + LOAD_DURATION;
     let mut tasks = Vec::with_capacity(clients);
 
     for socket in sockets {
       tasks.push(tokio::spawn(async move {
-        load_client(socket, payload_size, deadline).await
+        echo_load_client(socket, payload_size, deadline).await
       }));
     }
 
     let mut total = 0u64;
     for task in tasks {
-      total += task.await.expect("load task");
+      total += task.await.expect("echo load task");
     }
 
-    let seconds = LOAD_DURATION.as_secs_f64();
-    println!(
-      "{label:<10} payload={payload_size:>5}B clients={clients:>3} \
-       {:>10.0} req/s {:>8.1} MB/s",
-      total as f64 / seconds,
-      total as f64 * payload_size as f64 / seconds / 1_048_576.0,
-    );
-
-    total as f64 / seconds
-  })
+    total as f64 / LOAD_DURATION.as_secs_f64()
+  });
+  print_load_round(
+    "echo",
+    "payload",
+    payload_size,
+    clients,
+    role,
+    requests_per_second,
+  );
+  requests_per_second
 }
 
-fn heavy_request(seq: u64, body: usize) -> Vec<u8> {
-  let mut packet =
-    Vec::with_capacity(HEAVY_HEADER.len() + 8 + body + HEAVY_TRAILER.len());
-  packet.extend_from_slice(HEAVY_HEADER);
-  packet.extend_from_slice(&seq.to_le_bytes());
-  packet.extend(std::iter::repeat_n(0xAB, body));
-  packet.extend_from_slice(HEAVY_TRAILER);
-  packet
+fn run_echo_load(
+  framework_addr: SocketAddr, raw_tokio_addr: SocketAddr, payload_size: usize,
+  clients: usize,
+) {
+  let (mut framework_samples, mut raw_tokio_samples) =
+    run_alternating_rounds(LOAD_ROUNDS, |role| {
+      let addr = match role {
+        ServerRole::Framework => framework_addr,
+        ServerRole::RawTokio => raw_tokio_addr,
+      };
+      measure_echo_load(role, addr, payload_size, clients)
+    });
+  let framework = median(&mut framework_samples);
+  let raw_tokio = median(&mut raw_tokio_samples);
+  print_load_summary(
+    "echo",
+    "payload",
+    payload_size,
+    clients,
+    framework,
+    raw_tokio,
+  );
 }
 
-async fn heavy_ping_pong(
+// ---------------------------------------------------------------------------
+// Framed echo benchmarks
+// ---------------------------------------------------------------------------
+
+async fn framed_echo_ping_pong_once(
   addr: SocketAddr, requests: u64, body_size: usize,
 ) -> (Duration, u64) {
-  let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind heavy client");
-  socket.connect(addr).await.expect("connect heavy client");
+  let socket =
+    UdpSocket::bind("127.0.0.1:0").await.expect("bind framed echo client");
+  socket.connect(addr).await.expect("connect framed echo client");
   let mut response = vec![0u8; body_size];
   let mut completed = 0u64;
 
   let start = Instant::now();
   for seq in 1..=requests {
-    let request = heavy_request(seq, body_size);
+    let request = framed_echo_request(seq, body_size);
     if socket.send(&request).await.is_err() {
       break;
     }
 
-    match tokio::time::timeout(REQUEST_TIMEOUT, socket.recv(&mut response))
-      .await
+    match tokio::time::timeout(
+      REQUEST_TIMEOUT_DURATION,
+      socket.recv(&mut response),
+    )
+    .await
     {
-      Ok(Ok(n)) if n == body_size => completed += 1,
+      Ok(Ok(len)) if len == body_size => completed += 1,
       _ => break,
     }
   }
@@ -508,17 +621,21 @@ async fn heavy_ping_pong(
   (start.elapsed(), completed)
 }
 
-fn measure_heavy_ping_pong(
+fn measure_framed_echo_ping_pong(
   addr: SocketAddr, requests: u64, body_size: usize,
 ) -> f64 {
   let runtime = tokio::runtime::Builder::new_current_thread()
     .enable_all()
     .build()
-    .expect("heavy client runtime");
+    .expect("framed echo client runtime");
 
-  runtime.block_on(heavy_ping_pong(addr, WARMUP_REQUESTS, body_size));
+  runtime.block_on(framed_echo_ping_pong_once(
+    addr,
+    WARMUP_REQUESTS,
+    body_size,
+  ));
   let (elapsed, completed) =
-    runtime.block_on(heavy_ping_pong(addr, requests, body_size));
+    runtime.block_on(framed_echo_ping_pong_once(addr, requests, body_size));
   if completed == 0 {
     return f64::INFINITY;
   }
@@ -526,56 +643,27 @@ fn measure_heavy_ping_pong(
   elapsed.as_secs_f64() * 1e6 / completed as f64
 }
 
-fn bench_heavy_ping_pong_pair(
-  framework_addr: SocketAddr, raw_addr: SocketAddr, body_size: usize,
-) -> (f64, f64) {
-  let mut framework_samples = Vec::with_capacity(LATENCY_ROUNDS);
-  let mut raw_samples = Vec::with_capacity(LATENCY_ROUNDS);
-
-  for round in 0..LATENCY_ROUNDS {
-    if round % 2 == 0 {
-      framework_samples.push(measure_heavy_ping_pong(
-        framework_addr,
-        HEAVY_REQUESTS_PER_CLIENT,
+fn run_framed_echo_latency(
+  framework_addr: SocketAddr, raw_tokio_addr: SocketAddr, body_size: usize,
+) {
+  let (mut framework_samples, mut raw_tokio_samples) =
+    run_alternating_rounds(LATENCY_ROUNDS, |role| {
+      let addr = match role {
+        ServerRole::Framework => framework_addr,
+        ServerRole::RawTokio => raw_tokio_addr,
+      };
+      measure_framed_echo_ping_pong(
+        addr,
+        FRAMED_ECHO_REQUESTS_PER_CLIENT,
         body_size,
-      ));
-      raw_samples.push(measure_heavy_ping_pong(
-        raw_addr,
-        HEAVY_REQUESTS_PER_CLIENT,
-        body_size,
-      ));
-    } else {
-      raw_samples.push(measure_heavy_ping_pong(
-        raw_addr,
-        HEAVY_REQUESTS_PER_CLIENT,
-        body_size,
-      ));
-      framework_samples.push(measure_heavy_ping_pong(
-        framework_addr,
-        HEAVY_REQUESTS_PER_CLIENT,
-        body_size,
-      ));
-    }
-  }
-
+      )
+    });
   let framework = median(&mut framework_samples);
-  let raw = median(&mut raw_samples);
-  println!(
-    "heavy framework  body={body_size:>5}B median {framework:>8.2} us/req \
-     ({:>10.0} req/s)",
-    1e6 / framework,
-  );
-  println!(
-    "heavy raw tokio  body={body_size:>5}B median {raw:>8.2} us/req \
-     ({:>10.0} req/s)",
-    1e6 / raw,
-  );
-  println!("heavy framework/raw latency ratio: {:.2}x", framework / raw);
-
-  (framework, raw)
+  let raw_tokio = median(&mut raw_tokio_samples);
+  print_latency_summary("framed echo", "body", body_size, framework, raw_tokio);
 }
 
-async fn heavy_load_client(
+async fn framed_echo_load_client(
   socket: UdpSocket, body_size: usize, deadline: Instant,
 ) -> u64 {
   let mut response = vec![0u8; body_size];
@@ -583,15 +671,18 @@ async fn heavy_load_client(
   let mut seq = 1u64;
 
   while Instant::now() < deadline {
-    let request = heavy_request(seq, body_size);
+    let request = framed_echo_request(seq, body_size);
     if socket.send(&request).await.is_err() {
       break;
     }
 
-    match tokio::time::timeout(REQUEST_TIMEOUT, socket.recv(&mut response))
-      .await
+    match tokio::time::timeout(
+      REQUEST_TIMEOUT_DURATION,
+      socket.recv(&mut response),
+    )
+    .await
     {
-      Ok(Ok(n)) if n == body_size => completed += 1,
+      Ok(Ok(len)) if len == body_size => completed += 1,
       Ok(Ok(_)) => {},
       _ => {},
     }
@@ -602,162 +693,88 @@ async fn heavy_load_client(
   completed
 }
 
-fn bench_load_pair(
-  framework_addr: SocketAddr, raw_addr: SocketAddr, payload_size: usize,
-  clients: usize,
-) {
-  let mut framework_samples = Vec::with_capacity(LOAD_ROUNDS);
-  let mut raw_samples = Vec::with_capacity(LOAD_ROUNDS);
-
-  for round in 0..LOAD_ROUNDS {
-    if round % 2 == 0 {
-      framework_samples.push(bench_load(
-        "framework",
-        framework_addr,
-        payload_size,
-        clients,
-      ));
-      raw_samples.push(bench_load(
-        "raw tokio",
-        raw_addr,
-        payload_size,
-        clients,
-      ));
-    } else {
-      raw_samples.push(bench_load(
-        "raw tokio",
-        raw_addr,
-        payload_size,
-        clients,
-      ));
-      framework_samples.push(bench_load(
-        "framework",
-        framework_addr,
-        payload_size,
-        clients,
-      ));
-    }
-  }
-
-  let framework = median(&mut framework_samples);
-  let raw = median(&mut raw_samples);
-  println!(
-    "median payload={payload_size:>5}B clients={clients:>3} \
-     framework {framework:>10.0} req/s raw {raw:>10.0} req/s ratio {:.2}x",
-    framework / raw
-  );
-}
-
-fn bench_heavy_load(
-  label: &str, addr: SocketAddr, body_size: usize, clients: usize,
+fn measure_framed_echo_load(
+  role: ServerRole, addr: SocketAddr, body_size: usize, clients: usize,
 ) -> f64 {
-  let runtime = tokio::runtime::Builder::new_multi_thread()
-    .worker_threads(4)
-    .thread_name("bench-client")
-    .enable_all()
-    .build()
-    .expect("heavy load runtime");
-
-  runtime.block_on(async {
-    let sockets = prepare_clients(addr, clients).await;
+  let runtime = build_client_runtime();
+  let requests_per_second = runtime.block_on(async {
+    let sockets = prepare_load_clients(addr, clients).await;
     let deadline = Instant::now() + LOAD_DURATION;
     let mut tasks = Vec::with_capacity(clients);
 
     for socket in sockets {
       tasks.push(tokio::spawn(async move {
-        heavy_load_client(socket, body_size, deadline).await
+        framed_echo_load_client(socket, body_size, deadline).await
       }));
     }
 
     let mut total = 0u64;
     for task in tasks {
-      total += task.await.expect("heavy load task");
+      total += task.await.expect("framed echo load task");
     }
 
-    let seconds = LOAD_DURATION.as_secs_f64();
-    println!(
-      "{label:<10} body={body_size:>5}B clients={clients:>3} \
-       {:>10.0} req/s {:>8.1} MB/s",
-      total as f64 / seconds,
-      total as f64 * body_size as f64 / seconds / 1_048_576.0,
-    );
-
-    total as f64 / seconds
-  })
+    total as f64 / LOAD_DURATION.as_secs_f64()
+  });
+  print_load_round(
+    "framed echo",
+    "body",
+    body_size,
+    clients,
+    role,
+    requests_per_second,
+  );
+  requests_per_second
 }
 
-fn bench_heavy_load_pair(
-  framework_addr: SocketAddr, raw_addr: SocketAddr, body_size: usize,
+fn run_framed_echo_load(
+  framework_addr: SocketAddr, raw_tokio_addr: SocketAddr, body_size: usize,
   clients: usize,
 ) {
-  let mut framework_samples = Vec::with_capacity(LOAD_ROUNDS);
-  let mut raw_samples = Vec::with_capacity(LOAD_ROUNDS);
-
-  for round in 0..LOAD_ROUNDS {
-    if round % 2 == 0 {
-      framework_samples.push(bench_heavy_load(
-        "heavy fw",
-        framework_addr,
-        body_size,
-        clients,
-      ));
-      raw_samples.push(bench_heavy_load(
-        "heavy raw",
-        raw_addr,
-        body_size,
-        clients,
-      ));
-    } else {
-      raw_samples.push(bench_heavy_load(
-        "heavy raw",
-        raw_addr,
-        body_size,
-        clients,
-      ));
-      framework_samples.push(bench_heavy_load(
-        "heavy fw",
-        framework_addr,
-        body_size,
-        clients,
-      ));
-    }
-  }
-
+  let (mut framework_samples, mut raw_tokio_samples) =
+    run_alternating_rounds(LOAD_ROUNDS, |role| {
+      let addr = match role {
+        ServerRole::Framework => framework_addr,
+        ServerRole::RawTokio => raw_tokio_addr,
+      };
+      measure_framed_echo_load(role, addr, body_size, clients)
+    });
   let framework = median(&mut framework_samples);
-  let raw = median(&mut raw_samples);
-  println!(
-    "heavy median body={body_size:>5}B clients={clients:>3} \
-     framework {framework:>10.0} req/s raw {raw:>10.0} req/s ratio {:.2}x",
-    framework / raw
+  let raw_tokio = median(&mut raw_tokio_samples);
+  print_load_summary(
+    "framed echo",
+    "body",
+    body_size,
+    clients,
+    framework,
+    raw_tokio,
   );
 }
 
-async fn profile_load(sockets: Vec<UdpSocket>, deadline: Instant) -> u64 {
-  let mut tasks = Vec::new();
+// ---------------------------------------------------------------------------
+// Flamegraph profiling
+// ---------------------------------------------------------------------------
+
+async fn profile_echo_load(sockets: Vec<UdpSocket>, deadline: Instant) -> u64 {
+  let mut tasks = Vec::with_capacity(sockets.len());
 
   for socket in sockets {
     tasks.push(tokio::spawn(async move {
-      load_client(socket, PROFILE_PAYLOAD, deadline).await
+      echo_load_client(socket, PROFILE_PAYLOAD_SIZE, deadline).await
     }));
   }
 
   let mut total = 0u64;
   for task in tasks {
-    total += task.await.expect("profile task");
+    total += task.await.expect("profile load task");
   }
 
   total
 }
 
-fn profile_framework(addr: SocketAddr) {
-  let runtime = tokio::runtime::Builder::new_multi_thread()
-    .worker_threads(4)
-    .thread_name("bench-client")
-    .enable_all()
-    .build()
-    .expect("profile client runtime");
-
-  let sockets = runtime.block_on(prepare_clients(addr, PROFILE_CLIENTS));
+fn run_flamegraph_profile(addr: SocketAddr) {
+  let runtime = build_client_runtime();
+  let sockets =
+    runtime.block_on(prepare_load_clients(addr, PROFILE_CLIENT_COUNT));
 
   let guard = pprof::ProfilerGuardBuilder::default()
     .frequency(1000)
@@ -766,37 +783,36 @@ fn profile_framework(addr: SocketAddr) {
     .expect("start profiler");
 
   let deadline = Instant::now() + PROFILE_DURATION;
-  let requests = runtime.block_on(profile_load(sockets, deadline));
+  let requests = runtime.block_on(profile_echo_load(sockets, deadline));
 
   let report = guard.report().build().expect("build profile report");
   drop(guard);
 
-  let mut server_data = std::collections::HashMap::new();
+  let mut server_samples = HashMap::new();
   for (frames, count) in report.data {
     if frames.thread_name.starts_with("bench-server") {
-      *server_data.entry(frames).or_insert(0isize) += count;
+      *server_samples.entry(frames).or_insert(0isize) += count;
     }
   }
 
-  let total: isize = server_data.values().sum();
+  let total_samples: isize = server_samples.values().sum();
   let server_report =
-    pprof::Report { data: server_data, timing: report.timing };
+    pprof::Report { data: server_samples, timing: report.timing };
   let output_dir =
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/pprof");
   std::fs::create_dir_all(&output_dir).expect("create pprof dir");
   let output_dir = output_dir.canonicalize().unwrap_or(output_dir);
-  let svg_path = output_dir.join("datagram_overhead_server.svg");
+  let svg_path = output_dir.join(PROFILE_OUTPUT_FILE);
   let file = std::fs::File::create(&svg_path).expect("create flamegraph");
   server_report.flamegraph(file).expect("write flamegraph");
 
   println!(
-    "profiled {requests} requests in {:?}; server samples: {total}; \
-     flamegraph: {}",
-    PROFILE_DURATION,
+    "profiled {requests} requests in {PROFILE_DURATION:?}; server samples: \
+     {total_samples}; flamegraph: {}",
     svg_path.display()
   );
 
-  let mut leaf_counts = std::collections::HashMap::<String, isize>::new();
+  let mut leaf_samples = HashMap::<String, isize>::new();
   for (frames, count) in &server_report.data {
     let leaf = frames
       .frames
@@ -804,59 +820,89 @@ fn profile_framework(addr: SocketAddr) {
       .and_then(|symbols| symbols.last())
       .map(|symbol| symbol.name())
       .unwrap_or_else(|| "Unknown".to_string());
-    *leaf_counts.entry(leaf).or_insert(0) += *count;
+    *leaf_samples.entry(leaf).or_insert(0) += *count;
   }
 
-  let mut leaf_counts: Vec<_> = leaf_counts.into_iter().collect();
-  leaf_counts.sort_by_key(|a| std::cmp::Reverse(a.1));
+  let mut leaf_samples: Vec<_> = leaf_samples.into_iter().collect();
+  leaf_samples.sort_by_key(|a| std::cmp::Reverse(a.1));
   println!("top leaf frames (server):");
-  for (name, count) in leaf_counts.into_iter().take(20) {
+  for (name, count) in leaf_samples.into_iter().take(20) {
     println!("  {count:>6}  {name}");
   }
 }
 
 fn main() {
-  let framework_addr = free_udp_addr();
-  let mut framework = Server::start(ServerKind::Framework, framework_addr);
-
-  let raw_addr = free_udp_addr();
-  let mut raw = Server::start(ServerKind::Raw, raw_addr);
-
-  let heavy_addr = free_udp_addr();
-  let mut heavy = Server::start(ServerKind::Heavy, heavy_addr);
-
-  let raw_heavy_addr = free_udp_addr();
-  let mut raw_heavy = Server::start(ServerKind::RawHeavy, raw_heavy_addr);
+  let mut framework_echo = BenchServer::start(
+    ProtocolKind::Echo,
+    ServerRole::Framework,
+    free_udp_addr(),
+  );
+  let mut raw_tokio_echo = BenchServer::start(
+    ProtocolKind::Echo,
+    ServerRole::RawTokio,
+    free_udp_addr(),
+  );
+  let mut framework_framed_echo = BenchServer::start(
+    ProtocolKind::FramedEcho,
+    ServerRole::Framework,
+    free_udp_addr(),
+  );
+  let mut raw_tokio_framed_echo = BenchServer::start(
+    ProtocolKind::FramedEcho,
+    ServerRole::RawTokio,
+    free_udp_addr(),
+  );
 
   println!(
-    "== sequential ping-pong (single client, median of {LATENCY_ROUNDS} rounds) =="
+    "== echo ping-pong latency (single client, median of {LATENCY_ROUNDS} rounds) =="
   );
-  for payload_size in PAYLOADS {
-    bench_ping_pong_pair(framework.addr, raw.addr, payload_size);
+  for payload_size in ECHO_PAYLOAD_SIZES {
+    run_echo_latency(framework_echo.addr, raw_tokio_echo.addr, payload_size);
   }
 
-  println!("== concurrent sequential load (median of {LOAD_ROUNDS} rounds) ==");
-  for clients in CLIENT_COUNTS {
-    for payload_size in PAYLOADS {
-      bench_load_pair(framework.addr, raw.addr, payload_size, clients);
+  println!("== echo concurrent load (median of {LOAD_ROUNDS} rounds) ==");
+  for clients in ECHO_CLIENT_COUNTS {
+    for payload_size in ECHO_PAYLOAD_SIZES {
+      run_echo_load(
+        framework_echo.addr,
+        raw_tokio_echo.addr,
+        payload_size,
+        clients,
+      );
     }
   }
 
-  println!("== heavy protocol (parse header/seq/trailer + state) ==");
-  for body_size in [32usize, 1024] {
-    bench_heavy_ping_pong_pair(heavy.addr, raw_heavy.addr, body_size);
+  println!(
+    "== framed echo ping-pong latency (single client, median of \
+     {LATENCY_ROUNDS} rounds) =="
+  );
+  for body_size in FRAMED_ECHO_BODY_SIZES {
+    run_framed_echo_latency(
+      framework_framed_echo.addr,
+      raw_tokio_framed_echo.addr,
+      body_size,
+    );
   }
-  for clients in [1usize, 16, 64] {
-    for body_size in [32usize, 1024] {
-      bench_heavy_load_pair(heavy.addr, raw_heavy.addr, body_size, clients);
+
+  println!(
+    "== framed echo concurrent load (median of {LOAD_ROUNDS} rounds) =="
+  );
+  for clients in FRAMED_ECHO_CLIENT_COUNTS {
+    for body_size in FRAMED_ECHO_BODY_SIZES {
+      run_framed_echo_load(
+        framework_framed_echo.addr,
+        raw_tokio_framed_echo.addr,
+        body_size,
+        clients,
+      );
     }
   }
 
   println!("== flamegraph ==");
-  profile_framework(framework.addr);
+  run_flamegraph_profile(framework_echo.addr);
 
-  raw_heavy.stop();
-  heavy.stop();
-  raw.stop();
-  framework.stop();
+  raw_tokio_framed_echo.stop();
+  framework_framed_echo.stop();
+  raw_tokio_echo.stop();
+  framework_echo.stop();
 }

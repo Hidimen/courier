@@ -24,6 +24,7 @@ host_abi = { path = "../host_abi" }
 [dev-dependencies]
 tokio-test = "0.4.5"
 pprof = { version = "0.14", features = ["flamegraph"] }
+socket2 = { version = "0.6.5", features = ["all"] }
 
 [[bench]]
 name = "timer_set"
@@ -35,4 +36,8 @@ harness = false
 
 [[bench]]
 name = "datagram_overhead"
+harness = false
+
+[[bench]]
+name = "datagram_backpressure"
 harness = false

@@ -56,4 +56,53 @@ impl DatagramTransport for UdpTransport {
   async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> Result<usize> {
     self.0.send_to(buf, addr).await
   }
+
+  fn try_send_to(&self, buf: &[u8], addr: SocketAddr) -> Result<usize> {
+    self.0.try_send_to(buf, addr)
+  }
+
+  async fn writable(&self) -> Result<()> {
+    self.0.writable().await
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::{io::ErrorKind, net::SocketAddr, time::Duration};
+
+  use super::UdpTransport;
+  use crate::transport::{DatagramTransport, Transport};
+
+  fn localhost() -> SocketAddr {
+    "127.0.0.1:0".parse().unwrap()
+  }
+
+  #[tokio::test]
+  async fn non_blocking_send_delivers_a_datagram() {
+    let receiver = UdpTransport::bind(localhost()).unwrap();
+    let sender = UdpTransport::bind(localhost()).unwrap();
+    let receiver_addr = receiver.local_addr().unwrap();
+
+    loop {
+      sender.writable().await.unwrap();
+      match sender.try_send_to(b"ping", receiver_addr) {
+        Ok(4) => break,
+        Ok(n) => panic!("unexpected partial send of {n} bytes"),
+        Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+        Err(e) => panic!("unexpected send error: {e}"),
+      }
+    }
+
+    let mut buf = [0_u8; 8];
+    let (len, peer) = tokio::time::timeout(
+      Duration::from_secs(2),
+      receiver.recv_from(&mut buf),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(&buf[..len], b"ping");
+    assert_eq!(peer, sender.local_addr().unwrap());
+  }
 }

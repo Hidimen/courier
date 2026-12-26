@@ -1,4 +1,4 @@
-use std::{mem::take, net::SocketAddr};
+use std::{collections::VecDeque, mem::take, net::SocketAddr};
 
 use crate::Payload;
 
@@ -119,12 +119,16 @@ impl Output {
   /// length.
   ///
   /// Unlike [`take_bytes`](Self::take_bytes), the internal payload vector is
-  /// drained in place so its capacity is kept for the next step.
+  /// drained in place so its capacity is kept for the next step. Passing a
+  /// [`VecDeque`] lets the driver pop sent or failed datagrams from the front
+  /// without shifting the remaining queue.
   ///
   /// # Examples
   ///
   /// ```rust
   /// use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+  ///
+  /// use std::collections::VecDeque;
   ///
   /// use protocol::{Payload, datagram::Output};
   ///
@@ -132,17 +136,17 @@ impl Output {
   /// let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
   /// output.write_bytes(peer, Payload::from_static(b"hello")).unwrap();
   ///
-  /// let mut dst = Vec::new();
+  /// let mut dst = VecDeque::new();
   /// let len = output.take_bytes_into(&mut dst);
   /// assert_eq!(len, 5);
   /// assert_eq!(dst.len(), 1);
   /// ```
   pub fn take_bytes_into(
-    &mut self, dst: &mut Vec<(SocketAddr, Payload)>,
+    &mut self, dst: &mut VecDeque<(SocketAddr, Payload)>,
   ) -> usize {
     let len = self.budget - self.remaining;
     self.remaining = self.budget;
-    dst.append(&mut self.parts);
+    dst.extend(self.parts.drain(..));
     len
   }
 }
