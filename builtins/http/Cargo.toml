@@ -14,6 +14,7 @@ thiserror = "2.0.18"
 httparse = "1.10.1"
 bytes = "1.12.2"
 http_base = { version = "1.6.0", package = "http" }
+marquage = "0.1.2"
 
 extension = { path = "../../courier_core/extension" }
 depot = { path = "../../courier_core/depot" }
@@ -21,4 +22,7 @@ network = { path = "../../courier_core/network" }
 logger = { path = "../../courier_core/logger" }
 protocol = { path = "../../courier_core/protocol" }
 event = { path = "../../courier_core/event" }
-marquage = "0.1.2"
+fs = { path = "../../courier_core/fs" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

@@ -28,13 +28,59 @@ const MAX_HEADERS: usize = 100;
 const MAX_HEADER_SIZE: usize = 16 * 1024;
 /// Maximum total size of one request, including its body.
 const MAX_REQUEST_SIZE: usize = 1024 * 1024;
+/// Maximum number of file responses that may be prepared concurrently.
+///
+/// Reading is paused while this many responses are awaited so that a large
+/// pipelined request batch cannot spawn an unbounded number of tasks.
+const MAX_IN_FLIGHT: usize = 8;
+
+/// A command sent back to [`HttpProtocol`] by an asynchronous task.
+///
+/// # Examples
+///
+/// ```
+/// use http::HttpCommand;
+/// use protocol::Payload;
+///
+/// let command = HttpCommand::FileResponse {
+///   id: 0,
+///   response: Payload::from_static(b"HTTP/1.1 200 OK\r\n\r\n"),
+/// };
+/// assert!(matches!(command, HttpCommand::FileResponse { id: 0, .. }));
+/// ```
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum HttpCommand {
+  /// The encoded response for the file request `id`.
+  FileResponse {
+    /// The protocol-assigned identifier of the request.
+    id: u64,
+    /// The encoded HTTP response.
+    response: Payload,
+  },
+}
+
+/// A reserved position in the response order.
+#[derive(Debug)]
+enum ResponseSlot {
+  /// The response is ready to be written.
+  Ready(Payload),
+  /// The response is still being prepared by the task `u64`.
+  Pending(u64),
+}
 
 /// The HTTP/1.1 stream protocol.
 pub struct HttpProtocol {
   config: Arc<Config>,
   work_dir: WorkDir,
   buf: BytesMut,
-  pending: VecDeque<Payload>,
+  pending: VecDeque<ResponseSlot>,
+  /// Identifier assigned to the next asynchronous file request.
+  next_id: u64,
+  /// Number of [`ResponseSlot::Pending`] entries in `pending`.
+  in_flight: usize,
+  /// Whether reading has been paused to enforce [`MAX_IN_FLIGHT`].
+  read_paused: bool,
 }
 
 impl Default for HttpProtocol {
@@ -66,7 +112,15 @@ impl HttpProtocol {
   /// Creates a new HTTP protocol instance sharing `config` between connections.
   pub(crate) fn with_shared_config(config: Arc<Config>) -> Self {
     let work_dir = WorkDir::new(&config.work_dir);
-    Self { config, work_dir, buf: BytesMut::new(), pending: VecDeque::new() }
+    Self {
+      config,
+      work_dir,
+      buf: BytesMut::new(),
+      pending: VecDeque::new(),
+      next_id: 0,
+      in_flight: 0,
+      read_paused: false,
+    }
   }
 
   /// Parses one complete request from the internal buffer when available.
@@ -145,56 +199,109 @@ impl HttpProtocol {
     )))
   }
 
-  /// Builds a response for one request.
-  fn handle_request(&mut self, request: &Request) -> Payload {
+  /// Queues an immediately available response.
+  fn respond(&mut self, response: Payload) {
+    self.pending.push_back(ResponseSlot::Ready(response));
+  }
+
+  /// Starts preparing a file response in a detached task.
+  fn start_file_response(
+    &mut self, target: String, head_only: bool,
+    ctx: &mut Context<'_, HttpCommand>,
+  ) {
+    let id = self.next_id;
+    self.next_id = self.next_id.wrapping_add(1);
+    self.in_flight += 1;
+    self.pending.push_back(ResponseSlot::Pending(id));
+
+    let work_dir = self.work_dir.clone();
+    let config = Arc::clone(&self.config);
+    ctx.spawn_command(async move {
+      let response =
+        serve_file(&work_dir, &config.mime_types, &target, head_only).await;
+      HttpCommand::FileResponse { id, response: Payload::from(response) }
+    });
+  }
+
+  /// Handles one request, enqueuing its response slot in request order.
+  fn handle_request(
+    &mut self, request: &Request, ctx: &mut Context<'_, HttpCommand>,
+  ) -> Result<(), HttpError> {
     match request.method() {
-      "GET" | "HEAD" => self.handle_file(request),
-      "POST" => Payload::from(echo_body(request.body())),
-      _ => Payload::from(empty_response(StatusCode::METHOD_NOT_ALLOWED)),
+      "GET" | "HEAD" => {
+        let head_only = request.method() == "HEAD";
+        match request.path().parse::<Uri>() {
+          Ok(uri) => match get_path(&uri) {
+            RequestPath::Index => {
+              self.start_file_response(String::new(), head_only, ctx);
+            },
+            RequestPath::Concrete(path) => {
+              self.start_file_response(path.to_owned(), head_only, ctx);
+            },
+            RequestPath::Asterisk => {
+              self.respond(Payload::from(empty_response(
+                StatusCode::BAD_REQUEST,
+              )));
+            },
+          },
+          Err(_) => {
+            self
+              .respond(Payload::from(empty_response(StatusCode::BAD_REQUEST)));
+          },
+        }
+        Ok(())
+      },
+      "POST" => {
+        self.respond(Payload::from(echo_body(request.body())));
+        Ok(())
+      },
+      _ => {
+        self.respond(Payload::from(empty_response(
+          StatusCode::METHOD_NOT_ALLOWED,
+        )));
+        Ok(())
+      },
     }
   }
 
-  /// Builds a response that serves a file for a GET or HEAD request.
-  fn handle_file(&self, request: &Request) -> Payload {
-    match request.path().parse::<Uri>() {
-      Ok(uri) => match get_path(&uri) {
-        RequestPath::Index => {
-          let response = serve_file(
-            &self.work_dir,
-            &self.config.mime_types,
-            "",
-            request.method() == "HEAD",
-          );
-          Payload::from(response)
-        },
-        RequestPath::Concrete(path) => {
-          let response = serve_file(
-            &self.work_dir,
-            &self.config.mime_types,
-            path,
-            request.method() == "HEAD",
-          );
-          Payload::from(response)
-        },
-        RequestPath::Asterisk => {
-          Payload::from(empty_response(StatusCode::BAD_REQUEST))
-        },
+  /// Stores a completed file response in its reserved slot.
+  fn handle_command(
+    &mut self, ctx: &mut Context<'_, HttpCommand>, command: HttpCommand,
+  ) -> Result<(), HttpError> {
+    match command {
+      HttpCommand::FileResponse { id, response } => {
+        let slot = self.pending.iter_mut().find(|slot| {
+          matches!(slot, ResponseSlot::Pending(waiting) if *waiting == id)
+        });
+        if let Some(slot) = slot {
+          *slot = ResponseSlot::Ready(response);
+          self.in_flight -= 1;
+        }
       },
-      Err(_) => Payload::from(empty_response(StatusCode::BAD_REQUEST)),
     }
+
+    if self.read_paused && self.in_flight < MAX_IN_FLIGHT {
+      ctx.resume_read();
+      self.read_paused = false;
+    }
+
+    self.process_buffer(ctx)
   }
 
   /// Writes as much pending response data as the current output budget allows.
-  fn drain_output(&mut self, ctx: &mut Context<'_, ()>) -> bool {
+  fn drain_output(&mut self, ctx: &mut Context<'_, HttpCommand>) -> bool {
     let mut wrote = false;
 
     while let Some(front) = self.pending.front_mut() {
-      if ctx.write_bytes(front) == 0 {
+      let ResponseSlot::Ready(payload) = front else {
+        break;
+      };
+      if ctx.write_bytes(payload) == 0 {
         break;
       }
 
       wrote = true;
-      if front.is_empty() {
+      if payload.is_empty() {
         self.pending.pop_front();
       }
     }
@@ -204,11 +311,18 @@ impl HttpProtocol {
 
   /// Parses every complete request currently buffered and queues responses.
   fn process_buffer(
-    &mut self, ctx: &mut Context<'_, ()>,
+    &mut self, ctx: &mut Context<'_, HttpCommand>,
   ) -> Result<(), HttpError> {
-    while let Some(request) = self.parse_request()? {
-      let response = self.handle_request(&request);
-      self.pending.push_back(response);
+    while self.in_flight < MAX_IN_FLIGHT {
+      let Some(request) = self.parse_request()? else {
+        break;
+      };
+      self.handle_request(&request, ctx)?;
+    }
+
+    if !self.read_paused && self.in_flight >= MAX_IN_FLIGHT {
+      ctx.pause_read();
+      self.read_paused = true;
     }
 
     if self.drain_output(ctx) && self.pending.is_empty() {
@@ -228,7 +342,7 @@ fn range_of(base: &[u8], part: &[u8]) -> Range<usize> {
 
 impl Protocol for HttpProtocol {
   const NAME: &'static str = "courier:http";
-  type Command = ();
+  type Command = HttpCommand;
   type Error = HttpError;
 }
 
@@ -239,11 +353,13 @@ impl StreamProtocol for HttpProtocol {
   ) -> Result<(), Self::Error> {
     match input {
       Input::Opened => Ok(()),
-      Input::Command(()) => Ok(()),
       Input::Timer(_) => Ok(()),
+      Input::Command(command) => self.handle_command(ctx, command),
       Input::Closed(_) => {
-        self.buf.clear();
-        Ok(())
+        // Requests that were already buffered when the peer closed its write
+        // side must still be answered. Only an incomplete trailing request
+        // stays in the buffer.
+        self.process_buffer(ctx)
       },
       Input::Data(payload) => {
         self.buf.extend_from_slice(&payload);
@@ -256,14 +372,23 @@ impl StreamProtocol for HttpProtocol {
     &mut self, ctx: &mut Context<'_, Self::Command>, waker: &Waker,
   ) -> Poll<Result<(), Self::Error>> {
     let wrote = self.drain_output(ctx);
-    if self.pending.is_empty() {
+    let Some(front) = self.pending.front() else {
       if wrote {
         ctx.flush();
       }
-      Poll::Ready(Ok(()))
-    } else {
-      waker.wake_by_ref();
-      Poll::Pending
+      return Poll::Ready(Ok(()));
+    };
+
+    match front {
+      // Output was cut short by the budget. Wake the driver so it polls again
+      // and continues draining.
+      ResponseSlot::Ready(_) => {
+        waker.wake_by_ref();
+        Poll::Pending
+      },
+      // Waiting for a command. The command cell wakes the driver when the
+      // response arrives, so spinning here would only waste CPU.
+      ResponseSlot::Pending(_) => Poll::Pending,
     }
   }
 }
@@ -271,12 +396,22 @@ impl StreamProtocol for HttpProtocol {
 #[cfg(test)]
 mod tests {
   use std::{
+    future::poll_fn,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
     task::Poll,
     time::Instant,
   };
 
-  use protocol::{CommandCell, Payload, effect::Effects, stream::Output};
+  use protocol::{
+    CommandCell, Payload,
+    effect::{Effect, Effects},
+    stream::{
+      Output,
+      close::{CloseMode, CloseReason},
+    },
+  };
+  use tokio::task::JoinHandle;
 
   use super::*;
 
@@ -289,10 +424,92 @@ mod tests {
     parts.iter().flat_map(|part| part.iter().copied()).collect()
   }
 
-  fn feed(
-    proto: &mut HttpProtocol, input: Input<()>, budget: usize,
+  /// Drives a protocol while spawning the tasks it records as effects.
+  struct Harness {
+    proto: HttpProtocol,
+    commands: CommandCell<HttpCommand>,
+    tasks: Vec<JoinHandle<()>>,
+    read_paused: bool,
+  }
+
+  impl Harness {
+    fn new(proto: HttpProtocol) -> Self {
+      Self {
+        proto,
+        commands: CommandCell::new(),
+        tasks: Vec::new(),
+        read_paused: false,
+      }
+    }
+
+    fn feed(&mut self, input: Input<HttpCommand>, budget: usize) -> Vec<u8> {
+      let mut output = Output::new(budget);
+      let mut effects = Effects::new();
+      {
+        let mut ctx = Context::new(
+          Instant::now(),
+          peer_addr(),
+          &mut output,
+          &mut effects,
+          &self.commands,
+        );
+        self.proto.step(&mut ctx, input).unwrap();
+      }
+      let bytes = take_output(&mut output);
+      self.apply(&mut effects);
+      bytes
+    }
+
+    fn poll(
+      &mut self, budget: usize,
+    ) -> (Vec<u8>, Poll<Result<(), HttpError>>) {
+      let mut output = Output::new(budget);
+      let mut effects = Effects::new();
+      let polled = {
+        let mut ctx = Context::new(
+          Instant::now(),
+          peer_addr(),
+          &mut output,
+          &mut effects,
+          &self.commands,
+        );
+        self.proto.poll(&mut ctx, Waker::noop())
+      };
+      let bytes = take_output(&mut output);
+      self.apply(&mut effects);
+      (bytes, polled)
+    }
+
+    fn apply(&mut self, effects: &mut Effects<CloseMode>) {
+      for effect in effects.drain() {
+        match effect {
+          Effect::Spawn(task) => {
+            self.tasks.push(tokio::spawn(task.into_future()));
+          },
+          Effect::SetReadPaused(paused) => self.read_paused = paused,
+          _ => {},
+        }
+      }
+    }
+
+    async fn next_command(&self) -> HttpCommand {
+      poll_fn(|cx| self.commands.poll_recv(cx))
+        .await
+        .expect("the protocol still holds a command sender")
+    }
+
+    async fn finish_tasks(&mut self) {
+      for task in self.tasks.drain(..) {
+        task.await.unwrap();
+      }
+    }
+  }
+
+  /// Feeds one input without spawning the tasks it requested.
+  fn feed_without_spawning(
+    proto: &mut HttpProtocol, input: Input<HttpCommand>, budget: usize,
   ) -> Vec<u8> {
-    let commands = CommandCell::<()>::new();
+    let commands = CommandCell::<HttpCommand>::new();
     let mut output = Output::new(budget);
     let mut effects = Effects::new();
     {
@@ -311,7 +528,7 @@ mod tests {
   fn poll_once(
     proto: &mut HttpProtocol, budget: usize,
   ) -> (Vec<u8>, Poll<Result<(), HttpError>>) {
-    let commands = CommandCell::<()>::new();
+    let commands = CommandCell::<HttpCommand>::new();
     let mut output = Output::new(budget);
     let mut effects = Effects::new();
     let polled = {
@@ -327,11 +544,32 @@ mod tests {
     (take_output(&mut output), polled)
   }
 
+  fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir()
+      .join(format!("courier-http-proto-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+  }
+
+  fn proto_for(root: &Path) -> HttpProtocol {
+    HttpProtocol::with_config(Config {
+      work_dir: root.to_path_buf(),
+      ..Default::default()
+    })
+  }
+
+  fn command_id(command: &HttpCommand) -> u64 {
+    match command {
+      HttpCommand::FileResponse { id, .. } => *id,
+    }
+  }
+
   #[test]
   fn waits_for_partial_headers_and_body() {
     let mut proto = HttpProtocol::new();
 
-    let first = feed(
+    let first = feed_without_spawning(
       &mut proto,
       Input::Data(Payload::from_static(
         b"POST /echo HTTP/1.1\r\nContent-Length: 5\r\n\r",
@@ -340,8 +578,11 @@ mod tests {
     );
     assert!(first.is_empty());
 
-    let second =
-      feed(&mut proto, Input::Data(Payload::from_static(b"\nhello")), 1024);
+    let second = feed_without_spawning(
+      &mut proto,
+      Input::Data(Payload::from_static(b"\nhello")),
+      1024,
+    );
     assert!(second.starts_with(b"HTTP/1.1 200 OK\r\n"));
     assert!(second.ends_with(b"hello"));
   }
@@ -349,7 +590,7 @@ mod tests {
   #[test]
   fn handles_multiple_requests_in_one_data_payload() {
     let mut proto = HttpProtocol::new();
-    let out = feed(
+    let out = feed_without_spawning(
       &mut proto,
       Input::Data(Payload::from_static(
         b"POST /a HTTP/1.1\r\nContent-Length: 1\r\n\r\na\
@@ -373,7 +614,8 @@ mod tests {
         .into_bytes();
     request.extend_from_slice(&body);
 
-    let mut received = feed(&mut proto, Input::Data(request.into()), 128);
+    let mut received =
+      feed_without_spawning(&mut proto, Input::Data(request.into()), 128);
     assert_eq!(received.len(), 128);
 
     for _ in 0..100 {
@@ -391,5 +633,184 @@ mod tests {
     let mut expected = header.into_bytes();
     expected.extend_from_slice(&body);
     assert_eq!(received, expected);
+  }
+
+  #[tokio::test]
+  async fn serves_get_and_head_through_async_commands() {
+    let root = temp_dir("serve");
+    std::fs::write(root.join("hello.txt"), b"hello").unwrap();
+    let mut harness = Harness::new(proto_for(&root));
+
+    let output = harness.feed(
+      Input::Data(Payload::from_static(
+        b"GET /hello.txt HTTP/1.1\r\nHost: localhost\r\n\r\n",
+      )),
+      4096,
+    );
+    assert!(output.is_empty());
+    assert_eq!(harness.tasks.len(), 1);
+
+    let command = harness.next_command().await;
+    let output = harness.feed(Input::Command(command), 4096);
+    let response = String::from_utf8(output).unwrap().to_ascii_lowercase();
+    assert!(response.starts_with("http/1.1 200 ok\r\n"));
+    assert!(response.contains("content-length: 5\r\n"));
+    assert!(response.contains("content-type: text/plain"));
+    assert!(response.ends_with("\r\n\r\nhello"));
+
+    let output = harness.feed(
+      Input::Data(Payload::from_static(
+        b"HEAD /hello.txt HTTP/1.1\r\nHost: localhost\r\n\r\n",
+      )),
+      4096,
+    );
+    assert!(output.is_empty());
+    let command = harness.next_command().await;
+    let output = harness.feed(Input::Command(command), 4096);
+    let response = String::from_utf8(output).unwrap().to_ascii_lowercase();
+    assert!(response.starts_with("http/1.1 200 ok\r\n"));
+    assert!(response.contains("content-length: 5\r\n"));
+    assert!(response.ends_with("\r\n\r\n"));
+
+    harness.finish_tasks().await;
+    std::fs::remove_dir_all(root).unwrap();
+  }
+
+  #[tokio::test]
+  async fn serves_not_found_without_blocking_a_following_response() {
+    let root = temp_dir("missing");
+    std::fs::write(root.join("present.txt"), b"ok").unwrap();
+    let mut harness = Harness::new(proto_for(&root));
+
+    let output = harness.feed(
+      Input::Data(Payload::from_static(
+        b"GET /missing.txt HTTP/1.1\r\n\r\nGET /present.txt HTTP/1.1\r\n\r\n",
+      )),
+      4096,
+    );
+    assert!(output.is_empty());
+    assert_eq!(harness.tasks.len(), 2);
+
+    // Deliver the second slot's command first: its response must wait for the
+    // first slot to be filled even though it finished earlier.
+    let command_a = harness.next_command().await;
+    let command_b = harness.next_command().await;
+    let (first, second) = if command_id(&command_a) == 0 {
+      (command_a, command_b)
+    } else {
+      (command_b, command_a)
+    };
+    let output = harness.feed(Input::Command(second), 4096);
+    assert!(output.is_empty());
+
+    let output = harness.feed(Input::Command(first), 4096);
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.starts_with("HTTP/1.1 404 Not Found\r\n"));
+    assert_eq!(text.matches("HTTP/1.1 200 OK\r\n").count(), 1);
+    assert!(text.ends_with("\r\n\r\nok"));
+
+    harness.finish_tasks().await;
+    std::fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn keeps_pipelined_responses_in_request_order() {
+    let mut proto = HttpProtocol::new();
+    let output = feed_without_spawning(
+      &mut proto,
+      Input::Data(Payload::from_static(
+        b"GET /first HTTP/1.1\r\n\r\nGET /second HTTP/1.1\r\n\r\n",
+      )),
+      4096,
+    );
+    assert!(output.is_empty());
+
+    let output = feed_without_spawning(
+      &mut proto,
+      Input::Command(HttpCommand::FileResponse {
+        id: 1,
+        response: Payload::from_static(b"HTTP/1.1 200 OK\r\n\r\nsecond"),
+      }),
+      4096,
+    );
+    assert!(
+      output.is_empty(),
+      "the second response must wait for the first slot"
+    );
+
+    let output = feed_without_spawning(
+      &mut proto,
+      Input::Command(HttpCommand::FileResponse {
+        id: 0,
+        response: Payload::from_static(b"HTTP/1.1 200 OK\r\n\r\nfirst"),
+      }),
+      4096,
+    );
+    assert_eq!(
+      String::from_utf8(output).unwrap(),
+      "HTTP/1.1 200 OK\r\n\r\nfirstHTTP/1.1 200 OK\r\n\r\nsecond"
+    );
+  }
+
+  #[tokio::test]
+  async fn pauses_reading_at_the_in_flight_limit_and_resumes() {
+    let mut harness = Harness::new(HttpProtocol::new());
+    let mut requests = Vec::new();
+    for index in 0..MAX_IN_FLIGHT {
+      requests.extend_from_slice(
+        format!("GET /missing-{index} HTTP/1.1\r\n\r\n").as_bytes(),
+      );
+    }
+
+    let output = harness.feed(Input::Data(requests.into()), 4096);
+    assert!(output.is_empty());
+    assert_eq!(harness.tasks.len(), MAX_IN_FLIGHT);
+    assert!(harness.read_paused);
+
+    let command = harness.next_command().await;
+    harness.feed(Input::Command(command), 4096);
+    assert!(!harness.read_paused);
+
+    harness.finish_tasks().await;
+  }
+
+  #[tokio::test]
+  async fn answers_buffered_requests_after_peer_eof() {
+    let root = temp_dir("eof");
+    std::fs::write(root.join("file.txt"), b"ok").unwrap();
+    let mut harness = Harness::new(proto_for(&root));
+    let total = MAX_IN_FLIGHT + 2;
+
+    let mut requests = Vec::new();
+    for _ in 0..total {
+      requests.extend_from_slice(
+        b"GET /file.txt HTTP/1.1\r\nHost: localhost\r\n\r\n",
+      );
+    }
+    let output = harness.feed(Input::Data(requests.into()), 64 * 1024);
+    assert!(output.is_empty());
+    assert_eq!(harness.tasks.len(), MAX_IN_FLIGHT);
+    assert!(harness.read_paused);
+
+    // The peer half-closed while two complete requests are still buffered.
+    let output = harness.feed(Input::Closed(CloseReason::PeerClose), 64 * 1024);
+    assert!(output.is_empty());
+    assert_eq!(harness.tasks.len(), MAX_IN_FLIGHT);
+
+    let mut responses = Vec::new();
+    for _ in 0..total {
+      let command = harness.next_command().await;
+      responses.extend(harness.feed(Input::Command(command), 64 * 1024));
+    }
+    let (rest, polled) = harness.poll(64 * 1024);
+    responses.extend(rest);
+    assert!(matches!(polled, Poll::Ready(Ok(()))));
+
+    let text = String::from_utf8(responses).unwrap();
+    assert_eq!(text.matches("HTTP/1.1 200 OK\r\n").count(), total);
+    assert_eq!(text.matches("\r\n\r\nok").count(), total);
+
+    harness.finish_tasks().await;
+    std::fs::remove_dir_all(root).unwrap();
   }
 }

@@ -678,6 +678,9 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 [[package]]
 name = "fs"
 version = "0.1.0-alpha.3"
+dependencies = [
+ "tokio",
+]
 
 [[package]]
 name = "futures-core"
@@ -1768,6 +1771,7 @@ dependencies = [
  "depot",
  "event",
  "extension",
+ "fs",
  "http 1.6.0",
  "httparse",
  "logger",
@@ -1775,6 +1779,7 @@ dependencies = [
  "network",
  "protocol",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

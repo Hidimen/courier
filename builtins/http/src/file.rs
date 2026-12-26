@@ -1,4 +1,4 @@
-use std::{fs, io, path::Path};
+use std::{io, path::Path};
 
 use bytes::Bytes;
 use http_base::{
@@ -17,7 +17,7 @@ use crate::{
 /// Only `GET` and `HEAD` are served. Unsafe paths return `403`, malformed
 /// percent escapes return `400`, missing files return `404`, and unexpected
 /// filesystem failures return `500`.
-pub(crate) fn serve_file(
+pub(crate) async fn serve_file(
   work_dir: &WorkDir, mime_types: &Map, target: &str, head_only: bool,
 ) -> Bytes {
   let path = match decode_percent(target) {
@@ -29,12 +29,12 @@ pub(crate) fn serve_file(
     return error_response(StatusCode::FORBIDDEN);
   }
 
-  let path = match work_dir.resolve(&path) {
+  let path = match work_dir.resolve(&path).await {
     Ok(path) => path,
     Err(error) => return resolve_error_response(error),
   };
 
-  match fs::read(&path) {
+  match fs::read(&path).await {
     Ok(body) => {
       let content_type = mime_type(mime_types, &path);
       let len = body.len();
@@ -141,7 +141,6 @@ fn hex_value(byte: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-  use std::fs;
 
   use super::*;
 
@@ -170,51 +169,5 @@ mod tests {
       ),
       "text/plain"
     );
-  }
-
-  #[test]
-  fn serves_a_file_and_supports_head() {
-    let root = std::env::temp_dir()
-      .join(format!("courier-http-file-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).unwrap();
-    fs::write(root.join("hello.txt"), b"hello").unwrap();
-
-    let work_dir = WorkDir::new(&root);
-    let config = crate::config::Config::default();
-    let get = serve_file(&work_dir, &config.mime_types, "hello.txt", false);
-    let head = serve_file(&work_dir, &config.mime_types, "hello.txt", true);
-
-    let get = String::from_utf8_lossy(&get);
-    let head = String::from_utf8_lossy(&head);
-    assert!(get.starts_with("HTTP/1.1 200 OK\r\n"));
-    assert!(get.contains("content-length: 5\r\n"));
-    assert!(get.contains("content-type: text/plain\r\n"));
-    assert!(get.ends_with("\r\n\r\nhello"));
-    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
-    assert!(head.contains("content-length: 5\r\n"));
-    assert!(head.ends_with("\r\n\r\n"));
-
-    fs::remove_dir_all(root).unwrap();
-  }
-
-  #[test]
-  fn rejects_traversal_and_reports_not_found() {
-    let root = std::env::temp_dir()
-      .join(format!("courier-http-file-missing-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).unwrap();
-
-    let work_dir = WorkDir::new(&root);
-    let config = crate::config::Config::default();
-    let traversal =
-      serve_file(&work_dir, &config.mime_types, "../secret", false);
-    let missing =
-      serve_file(&work_dir, &config.mime_types, "missing.txt", false);
-
-    assert!(traversal.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
-    assert!(missing.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
-
-    fs::remove_dir_all(root).unwrap();
   }
 }

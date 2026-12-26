@@ -483,7 +483,7 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
       let Io { read, write } = &mut *io;
 
       let can_read = !*input_paused && !*output_blocked && !*read_done;
-      let can_poll = !*output_blocked && !*closed_delivered && !*protocol_ready;
+      let can_poll = !*output_blocked && !*protocol_ready;
       let can_write = *write_blocked && !*write_closed;
       let can_command = commands.is_active();
 
@@ -570,9 +570,14 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
       return Flow::Stop;
     }
 
-    // The peer closed its write side: deliver the final response and shut down
-    // the write half, while leaving the loop to stop once both sides are done.
-    if self.read_done && !self.write_closed && self.closed_delivered {
+    // The peer closed its write side and the protocol has finished every
+    // outstanding task. Drain the remaining output and shut down the write
+    // half; work spawned before the close may still need to produce a response.
+    if self.read_done
+      && !self.write_closed
+      && self.closed_delivered
+      && self.protocol_ready
+    {
       self.finish().await;
       return Flow::Stop;
     }
@@ -1003,6 +1008,83 @@ mod tests {
     .await
     .unwrap()
     .unwrap();
+    assert_eq!(received, b"done");
+    let _ = task.await;
+  }
+
+  #[tokio::test]
+  async fn async_command_completes_after_peer_eof() {
+    #[derive(Default)]
+    struct DeferredProto {
+      waiting: bool,
+    }
+
+    impl Protocol for DeferredProto {
+      type Command = &'static str;
+      type Error = std::io::Error;
+      const NAME: &'static str = "test:deferred";
+    }
+
+    impl StreamProtocol for DeferredProto {
+      fn step(
+        &mut self, ctx: &mut ProtoContext<'_, Self::Command>,
+        input: Input<Self::Command>,
+      ) -> Result<(), Self::Error> {
+        match input {
+          Input::Data(_) if !self.waiting => {
+            self.waiting = true;
+            ctx.spawn_command(async {
+              tokio::time::sleep(Duration::from_millis(20)).await;
+              "done"
+            });
+          },
+          Input::Command("done") => {
+            self.waiting = false;
+            let _ = ctx.write_bytes_all(Payload::from_static(b"done"));
+            ctx.flush();
+          },
+          _ => {},
+        }
+        Ok(())
+      }
+
+      fn poll(
+        &mut self, _ctx: &mut ProtoContext<'_, Self::Command>,
+        _waker: &std::task::Waker,
+      ) -> std::task::Poll<Result<(), Self::Error>> {
+        if self.waiting {
+          std::task::Poll::Pending
+        } else {
+          std::task::Poll::Ready(Ok(()))
+        }
+      }
+    }
+
+    let (mut client, server) = connected_pair().await;
+    let shutdown = CancellationToken::new();
+    let tracker = Arc::new(ActivityTracker::new());
+    let task = tokio::spawn(async move {
+      drive_stream(
+        DeferredProto::default(),
+        shutdown,
+        tracker,
+        network::transport::tcp::TcpStream::new(server),
+      )
+      .await;
+    });
+
+    client.write_all(b"request").await.unwrap();
+    client.shutdown().await.unwrap();
+
+    let mut received = Vec::new();
+    tokio::time::timeout(
+      Duration::from_secs(2),
+      client.read_to_end(&mut received),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
     assert_eq!(received, b"done");
     let _ = task.await;
   }

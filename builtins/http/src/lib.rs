@@ -7,7 +7,7 @@ pub mod response;
 pub mod uri;
 mod work_dir;
 
-pub use proto::HttpProtocol;
+pub use proto::{HttpCommand, HttpProtocol};
 
 // ======================= Register ======================= //
 use std::sync::Arc;

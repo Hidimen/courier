@@ -31,7 +31,7 @@ impl WorkDir {
   /// Parent and root components are rejected, directories fall back to
   /// `index.html`, and the canonical target must stay inside the canonical
   /// work directory.
-  pub(crate) fn resolve(
+  pub(crate) async fn resolve(
     &self, relative: &str,
   ) -> Result<PathBuf, ResolveError> {
     let mut rel = PathBuf::new();
@@ -49,19 +49,19 @@ impl WorkDir {
       rel.push("index.html");
     }
 
-    let root = self.root.canonicalize().map_err(map_io)?;
+    let root = fs::canonicalize(&self.root).await.map_err(map_io)?;
     let candidate = root.join(rel);
-    let metadata = std::fs::metadata(&candidate).map_err(map_io)?;
+    let metadata = fs::metadata(&candidate).await.map_err(map_io)?;
 
     let candidate =
       if metadata.is_dir() { candidate.join("index.html") } else { candidate };
-    let canonical = candidate.canonicalize().map_err(map_io)?;
+    let canonical = fs::canonicalize(&candidate).await.map_err(map_io)?;
 
     if !canonical.starts_with(&root) {
       return Err(ResolveError::Forbidden);
     }
 
-    let metadata = std::fs::metadata(&canonical).map_err(map_io)?;
+    let metadata = fs::metadata(&canonical).await.map_err(map_io)?;
     if !metadata.is_file() {
       return Err(ResolveError::NotFound);
     }
@@ -98,43 +98,43 @@ mod tests {
     dir
   }
 
-  #[test]
-  fn resolves_files_inside_the_root() {
+  #[tokio::test]
+  async fn resolves_files_inside_the_root() {
     let root = temp_dir("resolve");
     fs::write(root.join("hello.txt"), b"hello").unwrap();
     let work_dir = WorkDir::new(&root);
 
-    let resolved = work_dir.resolve("hello.txt").unwrap();
+    let resolved = work_dir.resolve("hello.txt").await.unwrap();
     assert_eq!(resolved, root.canonicalize().unwrap().join("hello.txt"));
     assert_eq!(work_dir.root(), root.as_path());
 
     fs::remove_dir_all(root).unwrap();
   }
 
-  #[test]
-  fn resolves_directories_to_index_html() {
+  #[tokio::test]
+  async fn resolves_directories_to_index_html() {
     let root = temp_dir("index");
     fs::create_dir_all(root.join("docs")).unwrap();
     fs::write(root.join("docs").join("index.html"), b"<h1>ok</h1>").unwrap();
     let work_dir = WorkDir::new(&root);
 
-    let resolved = work_dir.resolve("docs").unwrap();
+    let resolved = work_dir.resolve("docs").await.unwrap();
     assert!(resolved.ends_with(Path::new("docs").join("index.html")));
 
     fs::remove_dir_all(root).unwrap();
   }
 
-  #[test]
-  fn rejects_parent_traversal_and_missing_files() {
+  #[tokio::test]
+  async fn rejects_parent_traversal_and_missing_files() {
     let root = temp_dir("reject");
     let work_dir = WorkDir::new(&root);
 
     assert!(matches!(
-      work_dir.resolve("../escape"),
+      work_dir.resolve("../escape").await,
       Err(ResolveError::Forbidden)
     ));
     assert!(matches!(
-      work_dir.resolve("missing.txt"),
+      work_dir.resolve("missing.txt").await,
       Err(ResolveError::NotFound)
     ));
 
@@ -142,8 +142,8 @@ mod tests {
   }
 
   #[cfg(unix)]
-  #[test]
-  fn rejects_symlinks_that_escape_the_root() {
+  #[tokio::test]
+  async fn rejects_symlinks_that_escape_the_root() {
     use std::os::unix::fs::symlink;
 
     let root = temp_dir("symlink-root");
@@ -153,7 +153,7 @@ mod tests {
     let work_dir = WorkDir::new(&root);
 
     assert!(matches!(
-      work_dir.resolve("link.txt"),
+      work_dir.resolve("link.txt").await,
       Err(ResolveError::Forbidden)
     ));
 
