@@ -1,4 +1,4 @@
-use std::{io, path::Path};
+use std::{io, path::Path, sync::Arc};
 
 use bytes::Bytes;
 use http_base::{
@@ -6,11 +6,27 @@ use http_base::{
   header::{CONTENT_LENGTH, CONTENT_TYPE},
 };
 use marquage::Map;
+use protocol::{Payload, stream::FileSlice};
 
 use crate::{
   response::{build_response_bytes, build_response_bytes_with_no_body},
   work_dir::{ResolveError, WorkDir},
 };
+
+/// The body prepared for an HTTP file request.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum PreparedBody {
+  /// An in-memory response, including error responses and `HEAD` replies.
+  Bytes(Payload),
+  /// A response head followed by a file slice sent by the driver.
+  File {
+    /// The encoded response headers.
+    head: Payload,
+    /// The file range to send after `head`.
+    file: FileSlice,
+  },
+}
 
 /// Builds a response that serves a file below `work_dir`.
 ///
@@ -19,36 +35,60 @@ use crate::{
 /// filesystem failures return `500`.
 pub(crate) async fn serve_file(
   work_dir: &WorkDir, mime_types: &Map, target: &str, head_only: bool,
-) -> Bytes {
+) -> PreparedBody {
   let path = match decode_percent(target) {
     Some(path) => path,
-    None => return error_response(StatusCode::BAD_REQUEST),
+    None => {
+      return PreparedBody::Bytes(Payload::from(error_response(
+        StatusCode::BAD_REQUEST,
+      )));
+    },
   };
 
   if path.as_bytes().contains(&0) {
-    return error_response(StatusCode::FORBIDDEN);
+    return PreparedBody::Bytes(Payload::from(error_response(
+      StatusCode::FORBIDDEN,
+    )));
   }
 
   let path = match work_dir.resolve(&path).await {
     Ok(path) => path,
-    Err(error) => return resolve_error_response(error),
+    Err(error) => {
+      return PreparedBody::Bytes(Payload::from(resolve_error_response(error)));
+    },
   };
 
-  match fs::read(&path).await {
-    Ok(body) => {
-      let content_type = mime_type(mime_types, &path);
-      let len = body.len();
-      let body = if head_only { Bytes::new() } else { Bytes::from(body) };
-      let response = Response::builder()
-        .status(StatusCode::OK)
-        .version(Version::HTTP_11)
-        .header(CONTENT_LENGTH, len.to_string())
-        .header(CONTENT_TYPE, content_type)
-        .body(body)
-        .expect("valid response");
-      build_response_bytes(response)
+  match fs::open(&path).await {
+    Ok(file) => match file.metadata() {
+      Ok(metadata) if metadata.is_file() => {
+        let len = metadata.len();
+        let content_type = mime_type(mime_types, &path);
+        let response = Response::builder()
+          .status(StatusCode::OK)
+          .version(Version::HTTP_11)
+          .header(CONTENT_LENGTH, len.to_string())
+          .header(CONTENT_TYPE, content_type)
+          .body(Bytes::new())
+          .expect("valid response");
+        let head = Payload::from(build_response_bytes(response));
+
+        if head_only || len == 0 {
+          PreparedBody::Bytes(head)
+        } else {
+          PreparedBody::File {
+            head,
+            file: FileSlice::new(Arc::new(file), 0, len),
+          }
+        }
+      },
+      Ok(_) => PreparedBody::Bytes(Payload::from(error_response(
+        StatusCode::NOT_FOUND,
+      ))),
+      Err(error) => {
+        PreparedBody::Bytes(Payload::from(io_error_response(error)))
+      },
     },
-    Err(error) => io_error_response(error),
+    Err(error) => PreparedBody::Bytes(Payload::from(io_error_response(error))),
   }
 }
 

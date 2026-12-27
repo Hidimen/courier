@@ -3,7 +3,7 @@ use std::{future::Future, net::SocketAddr, time::Instant};
 use crate::{
   CommandCell, CommandSender, Payload, TimerId,
   effect::Effects,
-  stream::{close::CloseMode, output::*},
+  stream::{FileSlice, close::CloseMode, output::*},
 };
 
 pub struct Context<'a, C> {
@@ -75,7 +75,7 @@ impl<'a, C> Context<'a, C> {
   /// use protocol::{
   ///   command,
   ///   effect::Effects,
-  ///   stream::{Context, Output},
+  ///   stream::{Context, output::Output},
   /// };
   ///
   /// let mut output = Output::new(1024);
@@ -115,7 +115,7 @@ impl<'a, C> Context<'a, C> {
   /// use protocol::{
   ///   command,
   ///   effect::Effects,
-  ///   stream::{Context, Output},
+  ///   stream::{Context, output::Output},
   /// };
   ///
   /// let mut output = Output::new(1024);
@@ -151,7 +151,7 @@ impl<'a, C> Context<'a, C> {
   /// use protocol::{
   ///   Payload, command,
   ///   effect::Effects,
-  ///   stream::{Context, Output},
+  ///   stream::{Context, output::Output},
   /// };
   ///
   /// let mut output = Output::new(1024);
@@ -192,7 +192,7 @@ impl<'a, C> Context<'a, C> {
   /// use protocol::{
   ///   Payload, command,
   ///   effect::Effects,
-  ///   stream::{Context, Output},
+  ///   stream::{Context, output::Output},
   /// };
   ///
   /// let mut output = Output::new(1024);
@@ -209,6 +209,42 @@ impl<'a, C> Context<'a, C> {
   /// ```
   pub fn write_bytes_all(&mut self, bytes: Payload) -> Result<(), Payload> {
     self.out.write_bytes_all(bytes)
+  }
+
+  /// Appends a file slice to the output queue without consuming the current
+  /// output budget.
+  ///
+  /// # Examples
+  ///
+  /// ```no_run
+  /// use std::{
+  ///   fs::File,
+  ///   net::{IpAddr, Ipv4Addr, SocketAddr},
+  ///   sync::Arc,
+  ///   time::Instant,
+  /// };
+  ///
+  /// use protocol::{
+  ///   command,
+  ///   effect::Effects,
+  ///   stream::{Context, FileSlice, output::Output},
+  /// };
+  ///
+  /// let mut output = Output::new(1024);
+  /// let mut effects = Effects::new();
+  /// let commands = command::CommandCell::<()>::new();
+  /// let mut context = Context::new(
+  ///   Instant::now(),
+  ///   SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+  ///   &mut output,
+  ///   &mut effects,
+  ///   &commands,
+  /// );
+  /// let file = Arc::new(File::open("/tmp/example").unwrap());
+  /// context.write_file(FileSlice::new(file, 0, 10));
+  /// ```
+  pub fn write_file(&mut self, file: FileSlice) {
+    self.out.write_file(file);
   }
 
   pub fn flush(&mut self) {

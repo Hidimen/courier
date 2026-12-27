@@ -169,6 +169,30 @@ impl DirEntry {
   }
 }
 
+/// Opens a file for reading and returns the standard library handle.
+///
+/// The blocking open runs on the selected runtime's blocking pool. The
+/// returned [`std::fs::File`] can be sent to a driver for zero-copy sending
+/// or positional reads.
+///
+/// # Errors
+///
+/// Returns an error if the file does not exist or cannot be opened.
+///
+/// # Examples
+///
+/// ```no_run
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> std::io::Result<()> {
+/// let file = fs::open("logo.svg").await?;
+/// println!("{} bytes", file.metadata()?.len());
+/// # Ok(())
+/// # }
+/// ```
+pub async fn open(path: impl AsRef<Path>) -> io::Result<std::fs::File> {
+  Ok(tokio::fs::File::open(path).await?.into_std().await)
+}
+
 /// Reads the entire contents of a file as bytes.
 ///
 /// # Errors
@@ -601,6 +625,9 @@ mod tests {
     assert!(try_exists(&path).await.unwrap());
     assert_eq!(read(&path).await.unwrap(), b"hello");
     assert_eq!(read_to_string(&path).await.unwrap(), "hello");
+
+    let file = open(&path).await.unwrap();
+    assert_eq!(file.metadata().unwrap().len(), 5);
 
     write(&path, "world").await.unwrap();
     assert_eq!(read(&path).await.unwrap(), b"world");

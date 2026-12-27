@@ -21,7 +21,7 @@ pub trait StreamProtocol: Protocol {
   /// A protocol that has more to send should keep the remainder and produce it
   /// from [`Self::poll`] on the next opportunity.
   ///
-  /// [`Output`]: crate::stream::Output
+  /// [`Output`]: crate::stream::output::Output
   const OUTPUT_SIZE: usize = 64 * 1024;
 
   fn step(

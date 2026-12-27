@@ -1,5 +1,6 @@
 use std::{
   collections::VecDeque,
+  fs::File,
   future::Future,
   io::{self, ErrorKind, IoSlice},
   net::SocketAddr,
@@ -25,6 +26,15 @@ use sync::{CancellationToken, activity_tracker::ActivityTracker};
 use tokio::time::{Instant as TokioInstant, Sleep, sleep_until};
 
 use crate::timer::TimerSet;
+
+/// Maximum bytes a single `settle` turn may push to the transport.
+const WRITE_TURN_BUDGET: u64 = 2 * 1024 * 1024;
+/// Maximum bytes requested from a single zero-copy send call.
+const FILE_CHUNK_MAX: u64 = 2 * 1024 * 1024;
+/// Size of one fallback positional-read chunk.
+const COPY_CHUNK: usize = 64 * 1024;
+
+type CopyResult = Result<io::Result<Vec<u8>>, tokio::task::JoinError>;
 
 /// A [`Spawner`] backed by Tokio.
 #[derive(Clone, Copy, Debug, Default)]
@@ -73,6 +83,8 @@ enum Wake<C, E> {
   /// The protocol has no outstanding work until new input arrives.
   ProtocolReady,
   ProtocolError(E),
+  /// The fallback file-copy task completed.
+  CopyReady(CopyResult),
   Shutdown,
 }
 
@@ -87,6 +99,27 @@ fn is_retryable(e: &io::Error) -> bool {
 struct Io<S: Stream> {
   read: S::ReadHalf,
   write: S::WriteHalf,
+}
+
+struct FileProgress {
+  file: Arc<File>,
+  offset: u64,
+  remaining: u64,
+  fallback: bool,
+}
+
+enum PendingPart {
+  Bytes(Payload),
+  File(FileProgress),
+}
+
+impl PendingPart {
+  fn is_empty(&self) -> bool {
+    match self {
+      Self::Bytes(bytes) => bytes.is_empty(),
+      Self::File(file) => file.remaining == 0,
+    }
+  }
 }
 
 /// The protocol instance together with the output buffer it writes into.
@@ -136,9 +169,7 @@ impl<P: StreamProtocol> Proto<P> {
   }
 
   fn collect_output(&mut self, pending: &mut Pending) -> usize {
-    let len = self.output.take_bytes_into(&mut pending.queue);
-    pending.bytes += len;
-    len
+    self.output.drain_parts(|part| pending.push_part(part))
   }
 }
 
@@ -149,14 +180,20 @@ enum TryWrite {
   Drained,
   /// The transport would block; wait for writability before retrying.
   WouldBlock,
+  /// The turn budget was exhausted; yield and continue next turn.
+  BudgetExhausted,
+  /// Waiting for a fallback file-read task to finish.
+  CopyPending,
 }
 
 /// The buffers queued for the write half and their watermarks.
 struct Pending {
-  queue: VecDeque<Payload>,
-  bytes: usize,
+  queue: VecDeque<PendingPart>,
+  queued_bytes: usize,
   low_watermark: usize,
   high_watermark: usize,
+  /// In-flight fallback read for the front file, if any.
+  copy_file_task: Option<tokio::task::JoinHandle<io::Result<Vec<u8>>>>,
 }
 
 impl Pending {
@@ -164,19 +201,60 @@ impl Pending {
     let low_watermark = output_size / 5;
     let high_watermark = (output_size - low_watermark).max(1);
 
-    Self { queue: VecDeque::new(), bytes: 0, low_watermark, high_watermark }
+    Self {
+      queue: VecDeque::new(),
+      queued_bytes: 0,
+      low_watermark,
+      high_watermark,
+      copy_file_task: None,
+    }
   }
 
   fn clear(&mut self) {
     self.queue.clear();
-    self.bytes = 0;
+    self.queued_bytes = 0;
+    self.copy_file_task = None;
   }
 
-  fn try_write<W: WriteHalf>(&mut self, dst: &mut W) -> io::Result<TryWrite> {
+  fn has_sendable_output(&self) -> bool {
+    if self.copy_file_task.is_some() {
+      return false;
+    }
+    self.queue.iter().any(|part| !part.is_empty())
+  }
+
+  fn push_part(&mut self, part: OutputPart) {
+    match part {
+      OutputPart::Payload(bytes) => {
+        if bytes.is_empty() {
+          return;
+        }
+        self.queued_bytes = self.queued_bytes.saturating_add(bytes.len());
+        self.queue.push_back(PendingPart::Bytes(bytes));
+      },
+      OutputPart::File(slice) => {
+        if slice.is_empty() {
+          return;
+        }
+        let add = usize::try_from(slice.len).unwrap_or(usize::MAX);
+        self.queued_bytes = self.queued_bytes.saturating_add(add);
+        self.queue.push_back(PendingPart::File(FileProgress {
+          file: slice.fd,
+          offset: slice.offset,
+          remaining: slice.len,
+          fallback: false,
+        }));
+      },
+    }
+  }
+
+  fn try_write<W: WriteHalf>(
+    &mut self, dst: &mut W, budget: &mut u64,
+  ) -> io::Result<TryWrite> {
     const MAX_IOVECS: usize = 16;
 
     loop {
-      while matches!(self.queue.front(), Some(bytes) if bytes.is_empty()) {
+      while matches!(self.queue.front(), Some(part) if part.is_empty()) {
         self.queue.pop_front();
       }
 
@@ -184,69 +262,222 @@ impl Pending {
         return Ok(TryWrite::Drained);
       }
 
-      let mut bufs = [IoSlice::new(&[]); MAX_IOVECS];
-      let mut count = 0;
-      for bytes in &self.queue {
-        if bytes.is_empty() {
-          continue;
-        }
-
-        if count == MAX_IOVECS {
-          break;
-        }
-
-        bufs[count] = IoSlice::new(bytes);
-        count += 1;
+      if self.copy_file_task.is_some() {
+        return Ok(TryWrite::CopyPending);
       }
 
-      let written = match dst.try_write_vectored(&bufs[..count]) {
-        Ok(0) => {
-          return Err(io::Error::new(
-            ErrorKind::WriteZero,
-            "try_write_vectored returned 0",
-          ));
-        },
-        Ok(n) => n,
-        Err(e) if e.kind() == ErrorKind::WouldBlock => {
-          return Ok(TryWrite::WouldBlock);
-        },
-        Err(e) => return Err(e),
+      if *budget == 0 {
+        return Ok(TryWrite::BudgetExhausted);
+      }
+
+      if matches!(self.queue.front(), Some(PendingPart::Bytes(_))) {
+        let mut bufs = [IoSlice::new(&[]); MAX_IOVECS];
+        let mut count = 0;
+        let mut allowed = usize::try_from(*budget).unwrap_or(usize::MAX);
+
+        for part in &self.queue {
+          let PendingPart::Bytes(bytes) = part else {
+            break;
+          };
+          if bytes.is_empty() {
+            continue;
+          }
+          if count == MAX_IOVECS || allowed == 0 {
+            break;
+          }
+
+          let take = bytes.len().min(allowed);
+          bufs[count] = IoSlice::new(&bytes[..take]);
+          allowed -= take;
+          count += 1;
+        }
+
+        let written = match dst.try_write_vectored(&bufs[..count]) {
+          Ok(0) => {
+            return Err(io::Error::new(
+              ErrorKind::WriteZero,
+              "try_write_vectored returned 0",
+            ));
+          },
+          Ok(n) => n,
+          Err(e) if e.kind() == ErrorKind::WouldBlock => {
+            return Ok(TryWrite::WouldBlock);
+          },
+          Err(e) => return Err(e),
+        };
+
+        self.consume_written(written);
+        *budget -= written as u64;
+        continue;
+      }
+
+      let mut fallback = false;
+      let mut sent = None;
+      {
+        let Some(PendingPart::File(file)) = self.queue.front_mut() else {
+          unreachable!("front was checked to be a file");
+        };
+
+        if file.fallback {
+          fallback = true;
+        } else {
+          let want = file.remaining.min(*budget).min(FILE_CHUNK_MAX);
+          match dst.try_send_file(&file.file, file.offset, want) {
+            Ok(0) => {
+              return Err(io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "sendfile returned 0",
+              ));
+            },
+            Ok(n) => {
+              let n = n as u64;
+              file.offset = file.offset.checked_add(n).ok_or_else(|| {
+                io::Error::new(ErrorKind::InvalidInput, "file offset overflow")
+              })?;
+              file.remaining -= n;
+              sent = Some((n, file.remaining == 0));
+            },
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+              return Ok(TryWrite::WouldBlock);
+            },
+            Err(e) if e.kind() == ErrorKind::Unsupported => {
+              file.fallback = true;
+              fallback = true;
+            },
+            Err(e) => return Err(e),
+          }
+        }
+      }
+
+      if let Some((n, done)) = sent {
+        let n = n as usize;
+        self.queued_bytes = self.queued_bytes.saturating_sub(n);
+        *budget -= n as u64;
+        if done {
+          self.queue.pop_front();
+        }
+        continue;
+      }
+
+      if fallback {
+        self.start_copy()?;
+        return Ok(TryWrite::CopyPending);
+      }
+    }
+  }
+
+  fn start_copy(&mut self) -> io::Result<()> {
+    if self.copy_file_task.is_some() {
+      return Ok(());
+    }
+
+    let (file, offset, len) = {
+      let Some(PendingPart::File(file)) = self.queue.front() else {
+        return Err(io::Error::new(
+          ErrorKind::InvalidInput,
+          "no file at the front of pending queue",
+        ));
+      };
+      let len = file.remaining.min(COPY_CHUNK as u64) as usize;
+      (Arc::clone(&file.file), file.offset, len)
+    };
+
+    if len == 0 {
+      return Ok(());
+    }
+
+    self.copy_file_task = Some(tokio::task::spawn_blocking(move || {
+      let mut buf = vec![0_u8; len];
+      read_exact_at(&file, offset, &mut buf)?;
+      Ok(buf)
+    }));
+
+    Ok(())
+  }
+
+  fn install_copied_chunk(&mut self, data: Vec<u8>) -> io::Result<()> {
+    if data.is_empty() {
+      return Err(io::Error::new(
+        ErrorKind::UnexpectedEof,
+        "file ended before declared length",
+      ));
+    }
+
+    let n = data.len() as u64;
+    let done = {
+      let Some(PendingPart::File(file)) = self.queue.front_mut() else {
+        return Err(io::Error::new(
+          ErrorKind::InvalidInput,
+          "no file at the front of pending queue",
+        ));
       };
 
-      self.consume_written(written);
+      if n > file.remaining {
+        return Err(io::Error::new(
+          ErrorKind::InvalidInput,
+          "copied chunk exceeds remaining file length",
+        ));
+      }
+
+      file.offset = file.offset.checked_add(n).ok_or_else(|| {
+        io::Error::new(ErrorKind::InvalidInput, "file offset overflow")
+      })?;
+      file.remaining -= n;
+      file.remaining == 0
+    };
+
+    if done {
+      self.queue.pop_front();
     }
+    self.queue.push_front(PendingPart::Bytes(Payload::from(data)));
+
+    Ok(())
   }
 
   /// Removes `written` bytes from the front of the queue, splitting the
   /// front payload when only part of it was accepted.
   fn consume_written(&mut self, mut written: usize) {
     while written > 0 {
-      let Some(front) = self.queue.front_mut() else { break };
+      let Some(front) = self.queue.front_mut() else {
+        break;
+      };
 
       if front.is_empty() {
         self.queue.pop_front();
         continue;
       }
 
-      if written >= front.len() {
-        written -= front.len();
-        self.bytes -= front.len();
-        self.queue.pop_front();
-      } else {
-        self.bytes -= written;
-        *front = front.slice(written..);
-        written = 0;
+      match front {
+        PendingPart::Bytes(bytes) => {
+          if written >= bytes.len() {
+            written -= bytes.len();
+            self.queued_bytes = self.queued_bytes.saturating_sub(bytes.len());
+            self.queue.pop_front();
+          } else {
+            self.queued_bytes = self.queued_bytes.saturating_sub(written);
+            *bytes = bytes.slice(written..);
+            written = 0;
+          }
+        },
+        PendingPart::File(_) => break,
       }
     }
   }
 
-  /// Writes the whole queue using batched vectored writes, waiting for
-  /// writability whenever the transport would block.
+  /// Writes the whole queue using batched vectored writes and zero-copy file
+  /// sends, waiting for writability whenever the transport would block.
   async fn drain<W: WriteHalf>(&mut self, dst: &mut W) -> io::Result<()> {
     const MAX_IOVECS: usize = 16;
 
     loop {
-      while matches!(self.queue.front(), Some(bytes) if bytes.is_empty()) {
+      if let Some(copy) = self.copy_file_task.take() {
+        let data = copy.await.map_err(|e| {
+          io::Error::other(format!("file copy task failed: {e}"))
+        })??;
+        self.install_copied_chunk(data)?;
+      }
+
+      while matches!(self.queue.front(), Some(part) if part.is_empty()) {
         self.queue.pop_front();
       }
 
@@ -254,34 +485,141 @@ impl Pending {
         return Ok(());
       }
 
-      let mut bufs = [IoSlice::new(&[]); MAX_IOVECS];
-      let mut count = 0;
-      for bytes in &self.queue {
-        if bytes.is_empty() {
-          continue;
-        }
+      match self.queue.front() {
+        Some(PendingPart::Bytes(_)) => {
+          let mut bufs = [IoSlice::new(&[]); MAX_IOVECS];
+          let mut count = 0;
+          for part in &self.queue {
+            let PendingPart::Bytes(bytes) = part else {
+              break;
+            };
+            if bytes.is_empty() {
+              continue;
+            }
+            if count == MAX_IOVECS {
+              break;
+            }
+            bufs[count] = IoSlice::new(bytes);
+            count += 1;
+          }
 
-        if count == MAX_IOVECS {
-          break;
-        }
-
-        bufs[count] = IoSlice::new(bytes);
-        count += 1;
-      }
-
-      match dst.try_write_vectored(&bufs[..count]) {
-        Ok(0) => {
-          return Err(io::Error::new(
-            ErrorKind::WriteZero,
-            "try_write_vectored returned 0",
-          ));
+          match dst.try_write_vectored(&bufs[..count]) {
+            Ok(0) => {
+              return Err(io::Error::new(
+                ErrorKind::WriteZero,
+                "try_write_vectored returned 0",
+              ));
+            },
+            Ok(written) => self.consume_written(written),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+              dst.writable().await?
+            },
+            Err(e) => return Err(e),
+          }
         },
-        Ok(written) => self.consume_written(written),
-        Err(e) if e.kind() == ErrorKind::WouldBlock => dst.writable().await?,
-        Err(e) => return Err(e),
+        Some(PendingPart::File(_)) => {
+          let mut fallback = false;
+          let mut sent = None;
+          let mut would_block = false;
+          {
+            let Some(PendingPart::File(file)) = self.queue.front_mut() else {
+              unreachable!("front was checked to be a file");
+            };
+
+            if file.fallback {
+              fallback = true;
+            } else {
+              let want = file.remaining.min(FILE_CHUNK_MAX);
+              match dst.try_send_file(&file.file, file.offset, want) {
+                Ok(0) => {
+                  return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "sendfile returned 0",
+                  ));
+                },
+                Ok(n) => {
+                  let n = n as u64;
+                  file.offset =
+                    file.offset.checked_add(n).ok_or_else(|| {
+                      io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "file offset overflow",
+                      )
+                    })?;
+                  file.remaining -= n;
+                  sent = Some((n, file.remaining == 0));
+                },
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                  would_block = true;
+                },
+                Err(e) if e.kind() == ErrorKind::Unsupported => {
+                  file.fallback = true;
+                  fallback = true;
+                },
+                Err(e) => return Err(e),
+              }
+            }
+          }
+
+          if would_block {
+            dst.writable().await?;
+            continue;
+          }
+
+          if let Some((n, done)) = sent {
+            let n = n as usize;
+            self.queued_bytes = self.queued_bytes.saturating_sub(n);
+            if done {
+              self.queue.pop_front();
+            }
+            continue;
+          }
+
+          if fallback {
+            self.start_copy()?;
+          }
+        },
+        None => unreachable!("queue was checked to be non-empty"),
       }
     }
   }
+}
+
+fn read_exact_at(
+  file: &File, mut offset: u64, mut buf: &mut [u8],
+) -> io::Result<()> {
+  while !buf.is_empty() {
+    let n = read_at(file, buf, offset)?;
+    if n == 0 {
+      return Err(io::Error::new(
+        ErrorKind::UnexpectedEof,
+        "file ended before declared length",
+      ));
+    }
+    offset = offset.checked_add(n as u64).ok_or_else(|| {
+      io::Error::new(ErrorKind::InvalidInput, "file offset overflow")
+    })?;
+    let (_, rest) = buf.split_at_mut(n);
+    buf = rest;
+  }
+  Ok(())
+}
+
+#[cfg(unix)]
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+  use std::os::unix::fs::FileExt;
+  file.read_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+  use std::os::windows::fs::FileExt;
+  file.seek_read(buf, offset)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_at(_: &File, _: &mut [u8], _: u64) -> io::Result<usize> {
+  Err(io::Error::from(ErrorKind::Unsupported))
 }
 
 /// Drives one stream connection: waits for whichever source becomes ready,
@@ -390,6 +728,23 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
         error!("An unrecoverable error occurred when polling: {}", e);
         Flow::Stop
       },
+      Wake::CopyReady(result) => match result {
+        Ok(Ok(data)) => match self.pending.install_copied_chunk(data) {
+          Ok(()) => Flow::Continue,
+          Err(e) => {
+            error!("An unrecoverable error occurred when copying file: {}", e);
+            Flow::Stop
+          },
+        },
+        Ok(Err(e)) => {
+          error!("An unrecoverable error occurred when reading file: {}", e);
+          Flow::Stop
+        },
+        Err(e) => {
+          error!("The file copy task failed: {}", e);
+          Flow::Stop
+        },
+      },
       Wake::Command(command) => match command {
         Some(command) => self.feed(Input::Command(command)),
         None => Flow::Continue,
@@ -475,7 +830,6 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
         commands,
         input_paused,
         output_blocked,
-        write_blocked,
         read_done,
         write_closed,
         closed_delivered,
@@ -486,7 +840,7 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
 
       let can_read = !*input_paused && !*output_blocked && !*read_done;
       let can_poll = !*output_blocked && !*protocol_ready;
-      let can_write = *write_blocked && !*write_closed;
+      let can_write = !*write_closed && pending.has_sendable_output();
       let can_command = commands.is_active();
 
       let wake = tokio::select! {
@@ -496,6 +850,17 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
           Err(e) => Wake::Failed(e),
         },
         wake = std::future::poll_fn(|cx| {
+          let copy_ready = pending.copy_file_task.as_mut().and_then(|copy| {
+            match Pin::new(copy).poll(cx) {
+              Poll::Ready(result) => Some(result),
+              Poll::Pending => None,
+            }
+          });
+          if let Some(result) = copy_ready {
+            pending.copy_file_task = None;
+            return Poll::Ready(Wake::CopyReady(result));
+          }
+
           if can_command {
             match commands.poll_recv(cx) {
               Poll::Ready(Some(command)) => {
@@ -560,12 +925,17 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
       return Flow::Stop;
     }
 
-    if self.try_write() == Flow::Stop {
+    let (flow, yield_now) = self.try_write();
+    if flow == Flow::Stop {
       return Flow::Stop;
     }
 
     if flush {
       self.flush().await;
+    }
+
+    if yield_now {
+      tokio::task::yield_now().await;
     }
 
     if self.read_done && self.write_closed {
@@ -636,22 +1006,41 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
   }
 
   /// Writes as much pending data as the socket accepts and refreshes the
-  /// watermarks.
-  fn try_write(&mut self) -> Flow {
+  /// watermarks. Returns the driver flow and whether the task should yield
+  /// before continuing the next turn.
+  fn try_write(&mut self) -> (Flow, bool) {
     if self.write_closed {
       self.pending.clear();
       self.write_blocked = false;
-      return Flow::Continue;
+      return (Flow::Continue, false);
     }
 
     if self.write_blocked {
       self.refresh_backpressure();
-      return Flow::Continue;
+      return (Flow::Continue, false);
     }
 
-    match self.pending.try_write(&mut self.io.write) {
-      Ok(TryWrite::Drained) => self.write_blocked = false,
-      Ok(TryWrite::WouldBlock) => self.write_blocked = true,
+    let mut budget = WRITE_TURN_BUDGET;
+    let (flow, yield_now) = match self
+      .pending
+      .try_write(&mut self.io.write, &mut budget)
+    {
+      Ok(TryWrite::Drained) => {
+        self.write_blocked = false;
+        (Flow::Continue, false)
+      },
+      Ok(TryWrite::WouldBlock) => {
+        self.write_blocked = true;
+        (Flow::Continue, false)
+      },
+      Ok(TryWrite::BudgetExhausted) => {
+        self.write_blocked = false;
+        (Flow::Continue, true)
+      },
+      Ok(TryWrite::CopyPending) => {
+        self.write_blocked = false;
+        (Flow::Continue, false)
+      },
       Err(e) => {
         match e.kind() {
           ErrorKind::WriteZero => {
@@ -665,23 +1054,26 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
           },
         }
 
-        return Flow::Stop;
+        (Flow::Stop, false)
       },
-    }
+    };
 
-    self.refresh_backpressure();
-    Flow::Continue
+    if flow == Flow::Continue {
+      self.refresh_backpressure();
+    }
+    (flow, yield_now)
   }
 
   /// Updates the backpressure flag from the current queued byte count.
   fn refresh_backpressure(&mut self) {
-    self.output_blocked = if self.pending.bytes >= self.pending.high_watermark {
-      true
-    } else if self.pending.bytes <= self.pending.low_watermark {
-      false
-    } else {
-      self.output_blocked
-    };
+    self.output_blocked =
+      if self.pending.queued_bytes >= self.pending.high_watermark {
+        true
+      } else if self.pending.queued_bytes <= self.pending.low_watermark {
+        false
+      } else {
+        self.output_blocked
+      };
   }
 
   async fn handle_close(&mut self, mode: Option<CloseMode>) -> Flow {
@@ -793,20 +1185,31 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
 #[cfg(test)]
 mod tests {
   use std::{
-    sync::{Arc, Mutex},
+    fs::{self, File},
+    io::{self, IoSlice},
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+      Arc, Mutex,
+      atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Poll},
     time::Duration,
   };
 
+  use bytes::BytesMut;
+  use network::stream::{ReadHalf, Stream, WriteHalf};
   use protocol::{
     Payload, Protocol,
     stream::{
-      Context as ProtoContext, Input, StreamProtocol, close::CloseMode,
+      Context as ProtoContext, FileSlice, Input, StreamProtocol,
+      close::CloseMode, output::OutputPart,
     },
   };
   use sync::{CancellationToken, activity_tracker::ActivityTracker};
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-  use super::drive_stream;
+  use super::{COPY_CHUNK, Pending, TryWrite, WRITE_TURN_BUDGET, drive_stream};
 
   #[derive(Default)]
   struct StreamProto {
@@ -1150,5 +1553,355 @@ mod tests {
     let (total, max_chunk) = *stats.lock().unwrap();
     assert_eq!(total, payload.len());
     assert!(max_chunk <= ChunkProto::INPUT_SIZE);
+  }
+
+  static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+  struct TempFile {
+    path: PathBuf,
+    file: Arc<File>,
+  }
+
+  impl TempFile {
+    fn new(bytes: &[u8]) -> Self {
+      let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+      let path = std::env::temp_dir()
+        .join(format!("courier-stream-test-{}-{id}", std::process::id()));
+      fs::write(&path, bytes).unwrap();
+      let file = Arc::new(File::open(&path).unwrap());
+      Self { path, file }
+    }
+  }
+
+  impl Drop for TempFile {
+    fn drop(&mut self) {
+      let _ = fs::remove_file(&self.path);
+    }
+  }
+
+  struct FileProto {
+    file: Arc<File>,
+    offset: u64,
+    len: u64,
+  }
+
+  impl Protocol for FileProto {
+    type Command = ();
+    type Error = io::Error;
+    const NAME: &'static str = "test:file";
+  }
+
+  impl StreamProtocol for FileProto {
+    const INPUT_SIZE: usize = 1024;
+    const OUTPUT_SIZE: usize = 1024;
+
+    fn step(
+      &mut self, ctx: &mut ProtoContext<'_, Self::Command>,
+      input: Input<Self::Command>,
+    ) -> Result<(), Self::Error> {
+      if matches!(input, Input::Opened) {
+        ctx.write_all(b"head-").unwrap();
+        ctx.write_file(FileSlice::new(
+          Arc::clone(&self.file),
+          self.offset,
+          self.len,
+        ));
+        ctx.write_all(b"-trailer").unwrap();
+        ctx.flush();
+      }
+
+      Ok(())
+    }
+  }
+
+  struct FakeWriteHalf {
+    written: Arc<Mutex<Vec<u8>>>,
+  }
+
+  impl WriteHalf for FakeWriteHalf {
+    async fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+      self.written.lock().unwrap().extend_from_slice(buf);
+      Ok(buf.len())
+    }
+
+    async fn writable(&mut self) -> io::Result<()> {
+      Ok(())
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+      Ok(SocketAddr::from(([127, 0, 0, 1], 0)))
+    }
+
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+      Ok(SocketAddr::from(([127, 0, 0, 1], 0)))
+    }
+
+    fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
+      self.try_write_vectored(&[IoSlice::new(buf)])
+    }
+
+    fn try_write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+      let mut out = self.written.lock().unwrap();
+      let mut total = 0;
+      for buf in bufs {
+        out.extend_from_slice(buf);
+        total += buf.len();
+      }
+      Ok(total)
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+      Ok(())
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+      Ok(())
+    }
+  }
+
+  struct FallbackStream(network::transport::tcp::TcpStream);
+
+  struct FallbackReadHalf(network::transport::tcp::TcpReadHalf);
+
+  impl ReadHalf for FallbackReadHalf {
+    async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+      self.0.read(buf).await
+    }
+
+    async fn read_buf(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
+      self.0.read_buf(buf).await
+    }
+
+    async fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+      self.0.peek(buf).await
+    }
+
+    fn poll_peek(
+      &mut self, cx: &mut Context<'_>, buf: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+      self.0.poll_peek(cx, buf)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+      self.0.local_addr()
+    }
+
+    fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
+      self.0.try_read(buf)
+    }
+  }
+
+  struct FallbackWriteHalf(network::transport::tcp::TcpWriteHalf);
+
+  impl WriteHalf for FallbackWriteHalf {
+    async fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+      self.0.write(buf).await
+    }
+
+    async fn writable(&mut self) -> io::Result<()> {
+      self.0.writable().await
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+      self.0.local_addr()
+    }
+
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+      self.0.peer_addr()
+    }
+
+    fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
+      self.0.try_write(buf)
+    }
+
+    fn try_write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+      self.0.try_write_vectored(bufs)
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+      self.0.flush().await
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+      self.0.shutdown().await
+    }
+  }
+
+  impl Stream for FallbackStream {
+    type ReadHalf = FallbackReadHalf;
+    type WriteHalf = FallbackWriteHalf;
+
+    async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+      self.0.read(buf).await
+    }
+
+    async fn read_buf(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
+      self.0.read_buf(buf).await
+    }
+
+    async fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+      self.0.write(buf).await
+    }
+
+    async fn readable(&mut self) -> io::Result<()> {
+      self.0.readable().await
+    }
+
+    async fn writable(&mut self) -> io::Result<()> {
+      self.0.writable().await
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+      self.0.flush().await
+    }
+
+    async fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+      self.0.peek(buf).await
+    }
+
+    fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
+      self.0.try_read(buf)
+    }
+
+    fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
+      self.0.try_write(buf)
+    }
+
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+      self.0.peer_addr()
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+      self.0.local_addr()
+    }
+
+    fn split(self) -> (Self::ReadHalf, Self::WriteHalf) {
+      let (read, write) = self.0.split();
+      (FallbackReadHalf(read), FallbackWriteHalf(write))
+    }
+  }
+
+  #[tokio::test]
+  async fn file_slice_is_sent_between_bytes_in_order() {
+    let content: Vec<u8> =
+      (0..(2 * 1024 * 1024 + 10_000_usize)).map(|i| (i % 251) as u8).collect();
+    let temp = TempFile::new(&content);
+    let offset = 1234_u64;
+    let len = (2 * 1024 * 1024 + 4096) as u64;
+
+    let (mut client, server) = connected_pair().await;
+    let shutdown = CancellationToken::new();
+    let tracker = Arc::new(ActivityTracker::new());
+    let task = tokio::spawn(async move {
+      drive_stream(
+        FileProto { file: Arc::clone(&temp.file), offset, len },
+        shutdown,
+        tracker,
+        network::transport::tcp::TcpStream::new(server),
+      )
+      .await;
+    });
+
+    let mut expected = b"head-".to_vec();
+    expected
+      .extend_from_slice(&content[offset as usize..(offset + len) as usize]);
+    expected.extend_from_slice(b"-trailer");
+
+    let mut received = vec![0_u8; expected.len()];
+    tokio::time::timeout(
+      Duration::from_secs(5),
+      client.read_exact(&mut received),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(received, expected);
+
+    task.abort();
+    let _ = task.await;
+  }
+
+  #[tokio::test]
+  async fn fallback_copy_path_sends_file_in_order() {
+    let content: Vec<u8> =
+      (0..(COPY_CHUNK * 2 + 500_usize)).map(|i| (i % 251) as u8).collect();
+    let temp = TempFile::new(&content);
+    let offset = 77_u64;
+    let len = (COPY_CHUNK + 123) as u64;
+
+    let (mut client, server) = connected_pair().await;
+    let shutdown = CancellationToken::new();
+    let tracker = Arc::new(ActivityTracker::new());
+    let task = tokio::spawn(async move {
+      drive_stream(
+        FileProto { file: Arc::clone(&temp.file), offset, len },
+        shutdown,
+        tracker,
+        FallbackStream(network::transport::tcp::TcpStream::new(server)),
+      )
+      .await;
+    });
+
+    let mut expected = b"head-".to_vec();
+    expected
+      .extend_from_slice(&content[offset as usize..(offset + len) as usize]);
+    expected.extend_from_slice(b"-trailer");
+
+    let mut received = vec![0_u8; expected.len()];
+    tokio::time::timeout(
+      Duration::from_secs(5),
+      client.read_exact(&mut received),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(received, expected);
+
+    task.abort();
+    let _ = task.await;
+  }
+
+  #[tokio::test]
+  async fn pending_fallback_copy_preserves_order_and_queued_bytes() {
+    let content: Vec<u8> =
+      (0..(COPY_CHUNK * 2 + 100_usize)).map(|i| (i % 251) as u8).collect();
+    let temp = TempFile::new(&content);
+    let offset = 7_u64;
+    let len = (COPY_CHUNK + 50) as u64;
+
+    let mut pending = Pending::new(1024);
+    pending.push_part(OutputPart::Payload(Payload::from_static(b"a")));
+    pending.push_part(OutputPart::File(FileSlice::new(
+      Arc::clone(&temp.file),
+      offset,
+      len,
+    )));
+    pending.push_part(OutputPart::Payload(Payload::from_static(b"z")));
+
+    assert_eq!(pending.queued_bytes, 1 + COPY_CHUNK + 50 + 1);
+
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let mut dst = FakeWriteHalf { written: Arc::clone(&written) };
+    let mut budget = WRITE_TURN_BUDGET;
+
+    loop {
+      match pending.try_write(&mut dst, &mut budget).unwrap() {
+        TryWrite::Drained => break,
+        TryWrite::CopyPending => {
+          let data =
+            pending.copy_file_task.take().unwrap().await.unwrap().unwrap();
+          pending.install_copied_chunk(data).unwrap();
+        },
+        TryWrite::WouldBlock => unreachable!(),
+        TryWrite::BudgetExhausted => budget = WRITE_TURN_BUDGET,
+      }
+    }
+
+    assert_eq!(pending.queued_bytes, 0);
+    let mut expected = b"a".to_vec();
+    expected
+      .extend_from_slice(&content[offset as usize..(offset + len) as usize]);
+    expected.push(b'z');
+    assert_eq!(*written.lock().unwrap(), expected);
   }
 }

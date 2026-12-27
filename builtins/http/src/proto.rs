@@ -16,7 +16,7 @@ use protocol::{
 use crate::{
   config::Config,
   error::HttpError,
-  file::{echo_body, empty_response, serve_file},
+  file::{PreparedBody, echo_body, empty_response, serve_file},
   request::Request,
   uri::{RequestPath, get_path},
   work_dir::WorkDir,
@@ -39,24 +39,26 @@ const MAX_IN_FLIGHT: usize = 8;
 /// # Examples
 ///
 /// ```
-/// use http::HttpCommand;
+/// use http::{HttpCommand, file::PreparedBody};
 /// use protocol::Payload;
 ///
 /// let command = HttpCommand::FileResponse {
 ///   id: 0,
-///   response: Payload::from_static(b"HTTP/1.1 200 OK\r\n\r\n"),
+///   response: PreparedBody::Bytes(Payload::from_static(
+///     b"HTTP/1.1 200 OK\r\n\r\n",
+///   )),
 /// };
 /// assert!(matches!(command, HttpCommand::FileResponse { id: 0, .. }));
 /// ```
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum HttpCommand {
-  /// The encoded response for the file request `id`.
+  /// The prepared response for the file request `id`.
   FileResponse {
     /// The protocol-assigned identifier of the request.
     id: u64,
-    /// The encoded HTTP response.
-    response: Payload,
+    /// The encoded headers and optional file slice.
+    response: PreparedBody,
   },
 }
 
@@ -64,7 +66,7 @@ pub enum HttpCommand {
 #[derive(Debug)]
 enum ResponseSlot {
   /// The response is ready to be written.
-  Ready(Payload),
+  Ready(PreparedBody),
   /// The response is still being prepared by the task `u64`.
   Pending(u64),
 }
@@ -201,7 +203,7 @@ impl HttpProtocol {
 
   /// Queues an immediately available response.
   fn respond(&mut self, response: Payload) {
-    self.pending.push_back(ResponseSlot::Ready(response));
+    self.pending.push_back(ResponseSlot::Ready(PreparedBody::Bytes(response)));
   }
 
   /// Starts preparing a file response in a detached task.
@@ -219,7 +221,7 @@ impl HttpProtocol {
     ctx.spawn_command(async move {
       let response =
         serve_file(&work_dir, &config.mime_types, &target, head_only).await;
-      HttpCommand::FileResponse { id, response: Payload::from(response) }
+      HttpCommand::FileResponse { id, response }
     });
   }
 
@@ -293,16 +295,40 @@ impl HttpProtocol {
     let mut wrote = false;
 
     while let Some(front) = self.pending.front_mut() {
-      let ResponseSlot::Ready(payload) = front else {
+      let ResponseSlot::Ready(body) = front else {
         break;
       };
-      if ctx.write_bytes(payload) == 0 {
-        break;
-      }
 
-      wrote = true;
-      if payload.is_empty() {
-        self.pending.pop_front();
+      match body {
+        PreparedBody::Bytes(payload) => {
+          if ctx.write_bytes(payload) == 0 {
+            break;
+          }
+
+          wrote = true;
+          if payload.is_empty() {
+            self.pending.pop_front();
+          }
+        },
+        PreparedBody::File { head, file } => {
+          if !head.is_empty() {
+            if ctx.write_bytes(head) == 0 {
+              break;
+            }
+
+            wrote = true;
+          }
+
+          if !head.is_empty() {
+            break;
+          }
+
+          let file = file.clone();
+          ctx.write_file(file);
+          wrote = true;
+          self.pending.pop_front();
+          break;
+        },
       }
     }
 
@@ -419,9 +445,15 @@ mod tests {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
   }
 
-  fn take_output(output: &mut Output) -> Vec<u8> {
-    let (parts, _) = output.take_bytes();
-    parts.iter().flat_map(|part| part.iter().copied()).collect()
+  fn flatten_bytes(parts: Vec<OutputPart>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for part in parts {
+      match part {
+        OutputPart::Payload(payload) => bytes.extend_from_slice(&payload),
+        OutputPart::File(_) => panic!("unexpected file part"),
+      }
+    }
+    bytes
   }
 
   /// Drives a protocol while spawning the tasks it records as effects.
@@ -442,7 +474,9 @@ mod tests {
       }
     }
 
-    fn feed(&mut self, input: Input<HttpCommand>, budget: usize) -> Vec<u8> {
+    fn feed_parts(
+      &mut self, input: Input<HttpCommand>, budget: usize,
+    ) -> Vec<OutputPart> {
       let mut output = Output::new(budget);
       let mut effects = Effects::new();
       {
@@ -455,14 +489,18 @@ mod tests {
         );
         self.proto.step(&mut ctx, input).unwrap();
       }
-      let bytes = take_output(&mut output);
+      let parts = output.take_parts().0;
       self.apply(&mut effects);
-      bytes
+      parts
     }
 
-    fn poll(
+    fn feed(&mut self, input: Input<HttpCommand>, budget: usize) -> Vec<u8> {
+      flatten_bytes(self.feed_parts(input, budget))
+    }
+
+    fn poll_parts(
       &mut self, budget: usize,
-    ) -> (Vec<u8>, Poll<Result<(), HttpError>>) {
+    ) -> (Vec<OutputPart>, Poll<Result<(), HttpError>>) {
       let mut output = Output::new(budget);
       let mut effects = Effects::new();
       let polled = {
@@ -475,9 +513,9 @@ mod tests {
         );
         self.proto.poll(&mut ctx, Waker::noop())
       };
-      let bytes = take_output(&mut output);
+      let parts = output.take_parts().0;
       self.apply(&mut effects);
-      (bytes, polled)
+      (parts, polled)
     }
 
     fn apply(&mut self, effects: &mut Effects<CloseMode>) {
@@ -522,7 +560,7 @@ mod tests {
       );
       proto.step(&mut ctx, input).unwrap();
     }
-    take_output(&mut output)
+    flatten_bytes(output.take_parts().0)
   }
 
   fn poll_once(
@@ -541,7 +579,7 @@ mod tests {
       );
       proto.poll(&mut ctx, Waker::noop())
     };
-    (take_output(&mut output), polled)
+    (flatten_bytes(output.take_parts().0), polled)
   }
 
   fn temp_dir(name: &str) -> PathBuf {
@@ -651,12 +689,25 @@ mod tests {
     assert_eq!(harness.tasks.len(), 1);
 
     let command = harness.next_command().await;
-    let output = harness.feed(Input::Command(command), 4096);
-    let response = String::from_utf8(output).unwrap().to_ascii_lowercase();
-    assert!(response.starts_with("http/1.1 200 ok\r\n"));
-    assert!(response.contains("content-length: 5\r\n"));
-    assert!(response.contains("content-type: text/plain"));
-    assert!(response.ends_with("\r\n\r\nhello"));
+    let parts = harness.feed_parts(Input::Command(command), 4096);
+    assert_eq!(parts.len(), 2);
+    let head = match &parts[0] {
+      OutputPart::Payload(payload) => {
+        String::from_utf8(payload.to_vec()).unwrap().to_ascii_lowercase()
+      },
+      OutputPart::File(_) => panic!("expected the response head first"),
+    };
+    assert!(head.starts_with("http/1.1 200 ok\r\n"));
+    assert!(head.contains("content-length: 5\r\n"));
+    assert!(head.contains("content-type: text/plain"));
+    assert!(head.ends_with("\r\n\r\n"));
+    match &parts[1] {
+      OutputPart::File(file) => {
+        assert_eq!(file.offset, 0);
+        assert_eq!(file.len, 5);
+      },
+      OutputPart::Payload(_) => panic!("expected a file part second"),
+    }
 
     let output = harness.feed(
       Input::Data(Payload::from_static(
@@ -666,8 +717,10 @@ mod tests {
     );
     assert!(output.is_empty());
     let command = harness.next_command().await;
-    let output = harness.feed(Input::Command(command), 4096);
-    let response = String::from_utf8(output).unwrap().to_ascii_lowercase();
+    let parts = harness.feed_parts(Input::Command(command), 4096);
+    assert_eq!(parts.len(), 1);
+    let response =
+      String::from_utf8(flatten_bytes(parts)).unwrap().to_ascii_lowercase();
     assert!(response.starts_with("http/1.1 200 ok\r\n"));
     assert!(response.contains("content-length: 5\r\n"));
     assert!(response.ends_with("\r\n\r\n"));
@@ -700,14 +753,26 @@ mod tests {
     } else {
       (command_b, command_a)
     };
-    let output = harness.feed(Input::Command(second), 4096);
+    let output = harness.feed_parts(Input::Command(second), 4096);
     assert!(output.is_empty());
 
-    let output = harness.feed(Input::Command(first), 4096);
-    let text = String::from_utf8(output).unwrap();
+    let parts = harness.feed_parts(Input::Command(first), 4096);
+    let mut text = String::new();
+    let mut files = Vec::new();
+    for part in parts {
+      match part {
+        OutputPart::Payload(payload) => {
+          text.push_str(std::str::from_utf8(&payload).unwrap());
+        },
+        OutputPart::File(file) => files.push(file),
+      }
+    }
     assert!(text.starts_with("HTTP/1.1 404 Not Found\r\n"));
     assert_eq!(text.matches("HTTP/1.1 200 OK\r\n").count(), 1);
-    assert!(text.ends_with("\r\n\r\nok"));
+    assert!(text.ends_with("\r\n\r\n"));
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].offset, 0);
+    assert_eq!(files[0].len, 2);
 
     harness.finish_tasks().await;
     std::fs::remove_dir_all(root).unwrap();
@@ -729,7 +794,9 @@ mod tests {
       &mut proto,
       Input::Command(HttpCommand::FileResponse {
         id: 1,
-        response: Payload::from_static(b"HTTP/1.1 200 OK\r\n\r\nsecond"),
+        response: PreparedBody::Bytes(Payload::from_static(
+          b"HTTP/1.1 200 OK\r\n\r\nsecond",
+        )),
       }),
       4096,
     );
@@ -742,7 +809,9 @@ mod tests {
       &mut proto,
       Input::Command(HttpCommand::FileResponse {
         id: 0,
-        response: Payload::from_static(b"HTTP/1.1 200 OK\r\n\r\nfirst"),
+        response: PreparedBody::Bytes(Payload::from_static(
+          b"HTTP/1.1 200 OK\r\n\r\nfirst",
+        )),
       }),
       4096,
     );
@@ -798,17 +867,48 @@ mod tests {
     assert_eq!(harness.tasks.len(), MAX_IN_FLIGHT);
 
     let mut responses = Vec::new();
+    let mut file_count = 0_usize;
     for _ in 0..total {
       let command = harness.next_command().await;
-      responses.extend(harness.feed(Input::Command(command), 64 * 1024));
+      for part in harness.feed_parts(Input::Command(command), 64 * 1024) {
+        match part {
+          OutputPart::Payload(payload) => {
+            responses.extend_from_slice(&payload);
+          },
+          OutputPart::File(file) => {
+            assert_eq!(file.offset, 0);
+            assert_eq!(file.len, 2);
+            file_count += 1;
+          },
+        }
+      }
     }
-    let (rest, polled) = harness.poll(64 * 1024);
-    responses.extend(rest);
-    assert!(matches!(polled, Poll::Ready(Ok(()))));
+
+    loop {
+      let (parts, polled) = harness.poll_parts(64 * 1024);
+      for part in parts {
+        match part {
+          OutputPart::Payload(payload) => {
+            responses.extend_from_slice(&payload);
+          },
+          OutputPart::File(file) => {
+            assert_eq!(file.offset, 0);
+            assert_eq!(file.len, 2);
+            file_count += 1;
+          },
+        }
+      }
+
+      match polled {
+        Poll::Pending => continue,
+        Poll::Ready(Ok(())) => break,
+        Poll::Ready(Err(error)) => panic!("poll failed: {error}"),
+      }
+    }
 
     let text = String::from_utf8(responses).unwrap();
     assert_eq!(text.matches("HTTP/1.1 200 OK\r\n").count(), total);
-    assert_eq!(text.matches("\r\n\r\nok").count(), total);
+    assert_eq!(file_count, total);
 
     harness.finish_tasks().await;
     std::fs::remove_dir_all(root).unwrap();

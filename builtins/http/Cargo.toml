@@ -25,4 +25,16 @@ event = { path = "../../courier_core/event" }
 fs = { path = "../../courier_core/fs" }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = [
+  "fs",
+  "io-util",
+  "macros",
+  "net",
+  "rt",
+  "rt-multi-thread",
+  "time",
+] }
+
+[[bench]]
+name = "file_response"
+harness = false

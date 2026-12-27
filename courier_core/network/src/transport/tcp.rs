@@ -133,31 +133,7 @@ impl Stream for TcpStream {
 
   #[cfg(target_os = "linux")]
   fn try_send_file(&self, file: &File, offset: u64, len: u64) -> Result<usize> {
-    self.0.try_io(tokio::io::Interest::WRITABLE, || {
-      let mut off = libc::off_t::try_from(offset)
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-
-      loop {
-        let sent = unsafe {
-          use std::os::fd::AsRawFd;
-
-          libc::sendfile(
-            self.0.as_raw_fd(),
-            file.as_raw_fd(),
-            &mut off,
-            len as libc::size_t,
-          )
-        };
-        if sent >= 0 {
-          return Ok(sent as usize);
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() == std::io::ErrorKind::Interrupted {
-          continue;
-        }
-        return Err(error);
-      }
-    })
+    sendfile(&self.0, file, offset, len)
   }
 
   fn peer_addr(&self) -> Result<SocketAddr> {
@@ -256,6 +232,11 @@ impl WriteHalf for TcpWriteHalf {
     self.0.try_write_vectored(bufs)
   }
 
+  #[cfg(target_os = "linux")]
+  fn try_send_file(&self, file: &File, offset: u64, len: u64) -> Result<usize> {
+    sendfile(&self.0, file, offset, len)
+  }
+
   async fn flush(&mut self) -> Result<()> {
     Ok(())
   }
@@ -263,4 +244,35 @@ impl WriteHalf for TcpWriteHalf {
   async fn shutdown(&mut self) -> Result<()> {
     socket2::SockRef::from(&*self.0).shutdown(std::net::Shutdown::Write)
   }
+}
+
+#[cfg(target_os = "linux")]
+fn sendfile(
+  stream: &tokio::net::TcpStream, file: &File, offset: u64, len: u64,
+) -> Result<usize> {
+  use std::os::fd::AsRawFd;
+
+  stream.try_io(tokio::io::Interest::WRITABLE, || {
+    let mut off = libc::off_t::try_from(offset)
+      .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+
+    loop {
+      let sent = unsafe {
+        libc::sendfile(
+          stream.as_raw_fd(),
+          file.as_raw_fd(),
+          &mut off,
+          len as libc::size_t,
+        )
+      };
+      if sent >= 0 {
+        return Ok(sent as usize);
+      }
+      let error = std::io::Error::last_os_error();
+      if error.kind() == std::io::ErrorKind::Interrupted {
+        continue;
+      }
+      return Err(error);
+    }
+  })
 }
