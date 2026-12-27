@@ -2094,6 +2094,7 @@ name = "network"
 version = "0.1.0-alpha.3"
 dependencies = [
  "bytes",
+ "libc",
  "socket2",
  "tokio",
 ]

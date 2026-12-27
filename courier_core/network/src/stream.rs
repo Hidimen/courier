@@ -1,4 +1,5 @@
 use std::{
+  fs::File,
   io::{Error, ErrorKind, IoSlice, Result},
   net::SocketAddr,
   task::{Context, Poll},
@@ -18,6 +19,16 @@ pub trait Stream: Send + Sync + 'static {
     &mut self, buf: &mut [u8],
   ) -> impl Future<Output = Result<usize>> + Send;
 
+  /// Reads data from the read half into the unfilled capacity of `buf`.
+  ///
+  /// The bytes are appended to `buf`; implementations must not grow `buf` and
+  /// must read into its existing spare capacity only, so callers control the
+  /// maximum read size by sizing `buf`. Callers can then split off the new
+  /// bytes without copying them again.
+  fn read_buf(
+    &mut self, buf: &mut bytes::BytesMut,
+  ) -> impl Future<Output = Result<usize>> + Send;
+
   /// Writes data from `buf` to the stream.
   ///
   /// # Returns
@@ -25,6 +36,11 @@ pub trait Stream: Send + Sync + 'static {
   /// The number of bytes written.
   fn write(&mut self, buf: &[u8])
   -> impl Future<Output = Result<usize>> + Send;
+
+  /// Waits for readable event.
+  ///
+  /// This method will be yielding until `readable` event comes in.
+  fn readable(&mut self) -> impl Future<Output = Result<()>> + Send;
 
   /// Waits for writable event.
   ///
@@ -46,7 +62,7 @@ pub trait Stream: Send + Sync + 'static {
 
   /// Attempts a non-blocking read from the stream.
   ///
-  /// Returns immediately:
+  /// # Returns
   /// - `Ok(n)` where `n > 0` — data was read.
   /// - `Ok(0)` — the peer has closed the read half (EOF).
   /// - `Err(ref e)` if `e.kind() == WouldBlock` — stream is open but
@@ -58,12 +74,23 @@ pub trait Stream: Send + Sync + 'static {
 
   /// Attempts a non-blocking write to the stream.
   ///
-  /// Returns immediately:
+  /// # Returns
   /// - `Ok(n)` — `n` bytes were written.
   /// - `Err(ref e)` if `e.kind() == WouldBlock` — the write would
   ///   block (stream buffer is full).
   /// - `Err(e)` — a fatal error (broken pipe, etc.).
   fn try_write(&self, buf: &[u8]) -> Result<usize>;
+
+  /// Attempts to send a file without copying data.
+  ///
+  /// # Returns
+  /// - `Ok(n)` — `n` bytes of file were written.
+  /// - `Err(e)` if `e.kind() == Unsupported` — not support `sendfile`.
+  /// - `Err(e)` — a fatal error (broken pipe, etc.).
+  fn try_send_file(&self, file: &File, offset: u64, len: u64) -> Result<usize> {
+    let _ = (file, offset, len);
+    Err(Error::from(ErrorKind::Unsupported))
+  }
 
   /// Returns the peer address of this stream.
   fn peer_addr(&self) -> Result<SocketAddr>;
@@ -174,7 +201,7 @@ pub trait ReadHalf: Send + Sync + Sized + 'static {
 
   /// Attempts a non-blocking read from the read half.
   ///
-  /// Returns immediately:
+  /// # Returns:
   /// - `Ok(n)` where `n > 0` — data was read.
   /// - `Ok(0)` — the peer has closed (EOF).
   /// - `Err(ref e)` if `e.kind() == WouldBlock` — open but no data
@@ -205,15 +232,27 @@ pub trait WriteHalf: Send + Sync + Sized + 'static {
 
   /// Attempts a non-blocking write to the write half.
   ///
-  /// Returns immediately:
+  /// # Returns
   /// - `Ok(n)` — `n` bytes were written.
   /// - `Err(ref e)` if `e.kind() == WouldBlock` — the write would
   ///   block.
   /// - `Err(e)` — a fatal error (broken pipe, etc.).
   fn try_write(&self, buf: &[u8]) -> Result<usize>;
 
+  /// Attempts to send a file without copying data.
+  ///
+  /// # Returns
+  /// - `Ok(n)` — `n` bytes of file were written.
+  /// - `Err(e)` if `e.kind() == Unsupported` — not support `sendfile`.
+  /// - `Err(e)` — a fatal error (broken pipe, etc.).
+  fn try_send_file(&self, file: &File, offset: u64, len: u64) -> Result<usize> {
+    let _ = (file, offset, len);
+    Err(Error::from(ErrorKind::Unsupported))
+  }
+
   /// Attempts a non-blocking vectored write to the write half.
   ///
+  /// # Returns
   /// Returns immediately with the same error semantics as
   /// [`try_write`](Self::try_write). The default implementation writes the
   /// first non-empty buffer so transports without native gather support stay

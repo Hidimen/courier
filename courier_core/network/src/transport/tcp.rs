@@ -1,6 +1,8 @@
 use std::{
-  io::{IoSlice, Result},
+  fs::File,
+  io::{ErrorKind, IoSlice, Result},
   net::{SocketAddr, TcpListener},
+  sync::Arc,
   task::{Context, Poll},
 };
 
@@ -97,8 +99,16 @@ impl Stream for TcpStream {
     self.0.read(buf).await
   }
 
+  async fn read_buf(&mut self, buf: &mut bytes::BytesMut) -> Result<usize> {
+    self.0.read_buf(buf).await
+  }
+
   async fn write(&mut self, buf: &[u8]) -> Result<usize> {
     self.0.write(buf).await
+  }
+
+  async fn readable(&mut self) -> Result<()> {
+    self.0.readable().await
   }
 
   async fn writable(&mut self) -> Result<()> {
@@ -121,6 +131,35 @@ impl Stream for TcpStream {
     self.0.try_write(buf)
   }
 
+  #[cfg(target_os = "linux")]
+  fn try_send_file(&self, file: &File, offset: u64, len: u64) -> Result<usize> {
+    self.0.try_io(tokio::io::Interest::WRITABLE, || {
+      let mut off = libc::off_t::try_from(offset)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+
+      loop {
+        let sent = unsafe {
+          use std::os::fd::AsRawFd;
+
+          libc::sendfile(
+            self.0.as_raw_fd(),
+            file.as_raw_fd(),
+            &mut off,
+            len as libc::size_t,
+          )
+        };
+        if sent >= 0 {
+          return Ok(sent as usize);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+          continue;
+        }
+        return Err(error);
+      }
+    })
+  }
+
   fn peer_addr(&self) -> Result<SocketAddr> {
     self.0.peer_addr()
   }
@@ -130,20 +169,36 @@ impl Stream for TcpStream {
   }
 
   fn split(self) -> (Self::ReadHalf, Self::WriteHalf) {
-    let (read, write) = self.0.into_split();
-    (TcpReadHalf(read), TcpWriteHalf(write))
+    let this = Arc::new(self.0);
+    (TcpReadHalf(this.clone()), TcpWriteHalf(this))
   }
 }
 
-pub struct TcpReadHalf(tokio::net::tcp::OwnedReadHalf);
+pub struct TcpReadHalf(Arc<tokio::net::TcpStream>);
 
 impl ReadHalf for TcpReadHalf {
   async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-    self.0.read(buf).await
+    loop {
+      match self.0.try_read(buf) {
+        Ok(n) => return Ok(n),
+        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+          self.0.readable().await?;
+        },
+        Err(e) => return Err(e),
+      }
+    }
   }
 
   async fn read_buf(&mut self, buf: &mut bytes::BytesMut) -> Result<usize> {
-    self.0.read_buf(buf).await
+    loop {
+      match self.0.try_read_buf(buf) {
+        Ok(n) => return Ok(n),
+        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+          self.0.readable().await?;
+        },
+        Err(e) => return Err(e),
+      }
+    }
   }
 
   async fn peek(&mut self, buf: &mut [u8]) -> Result<usize> {
@@ -166,11 +221,19 @@ impl ReadHalf for TcpReadHalf {
   }
 }
 
-pub struct TcpWriteHalf(tokio::net::tcp::OwnedWriteHalf);
+pub struct TcpWriteHalf(Arc<tokio::net::TcpStream>);
 
 impl WriteHalf for TcpWriteHalf {
   async fn write(&mut self, buf: &[u8]) -> Result<usize> {
-    self.0.write(buf).await
+    loop {
+      match self.0.try_write(buf) {
+        Ok(n) => return Ok(n),
+        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+          self.0.writable().await?;
+        },
+        Err(e) => return Err(e),
+      }
+    }
   }
 
   async fn writable(&mut self) -> Result<()> {
@@ -194,10 +257,10 @@ impl WriteHalf for TcpWriteHalf {
   }
 
   async fn flush(&mut self) -> Result<()> {
-    self.0.flush().await
+    Ok(())
   }
 
   async fn shutdown(&mut self) -> Result<()> {
-    self.0.shutdown().await
+    socket2::SockRef::from(&*self.0).shutdown(std::net::Shutdown::Write)
   }
 }
