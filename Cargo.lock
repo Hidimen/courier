@@ -1778,6 +1778,7 @@ dependencies = [
  "logger",
  "marquage",
  "network",
+ "pprof",
  "protocol",
  "thiserror 2.0.21",
  "tokio",

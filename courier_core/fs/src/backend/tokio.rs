@@ -169,6 +169,34 @@ impl DirEntry {
   }
 }
 
+/// Runs a blocking filesystem closure on the runtime's blocking pool.
+///
+/// This is useful for composing several blocking filesystem calls without
+/// paying a thread-pool round trip for each one.
+///
+/// # Errors
+///
+/// Returns an error if the blocking task cannot be completed, for example
+/// because the runtime is shutting down or the closure panicked.
+///
+/// # Examples
+///
+/// ```rust
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> std::io::Result<()> {
+/// let value = fs::run_blocking(|| 42).await?;
+/// assert_eq!(value, 42);
+/// # Ok(())
+/// # }
+/// ```
+pub async fn run_blocking<T, F>(f: F) -> io::Result<T>
+where
+  T: Send + 'static,
+  F: FnOnce() -> T + Send + 'static,
+{
+  tokio::task::spawn_blocking(f).await.map_err(io::Error::other)
+}
+
 /// Opens a file for reading and returns the standard library handle.
 ///
 /// The blocking open runs on the selected runtime's blocking pool. The
@@ -190,7 +218,10 @@ impl DirEntry {
 /// # }
 /// ```
 pub async fn open(path: impl AsRef<Path>) -> io::Result<std::fs::File> {
-  Ok(tokio::fs::File::open(path).await?.into_std().await)
+  let path = path.as_ref().to_path_buf();
+  tokio::task::spawn_blocking(move || std::fs::File::open(path))
+    .await
+    .map_err(io::Error::other)?
 }
 
 /// Reads the entire contents of a file as bytes.
@@ -613,6 +644,11 @@ mod tests {
     fn drop(&mut self) {
       let _ = std::fs::remove_dir_all(&self.0);
     }
+  }
+
+  #[tokio::test]
+  async fn runs_blocking_closures() {
+    assert_eq!(run_blocking(|| 42).await.unwrap(), 42);
   }
 
   #[tokio::test]

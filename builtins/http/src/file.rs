@@ -51,44 +51,28 @@ pub(crate) async fn serve_file(
     )));
   }
 
-  let path = match work_dir.resolve(&path).await {
-    Ok(path) => path,
+  let (path, file, metadata) = match work_dir.resolve_and_open(&path).await {
+    Ok(result) => result,
     Err(error) => {
       return PreparedBody::Bytes(Payload::from(resolve_error_response(error)));
     },
   };
 
-  match fs::open(&path).await {
-    Ok(file) => match file.metadata() {
-      Ok(metadata) if metadata.is_file() => {
-        let len = metadata.len();
-        let content_type = mime_type(mime_types, &path);
-        let response = Response::builder()
-          .status(StatusCode::OK)
-          .version(Version::HTTP_11)
-          .header(CONTENT_LENGTH, len.to_string())
-          .header(CONTENT_TYPE, content_type)
-          .body(Bytes::new())
-          .expect("valid response");
-        let head = Payload::from(build_response_bytes(response));
+  let len = metadata.len();
+  let content_type = mime_type(mime_types, &path);
+  let response = Response::builder()
+    .status(StatusCode::OK)
+    .version(Version::HTTP_11)
+    .header(CONTENT_LENGTH, len.to_string())
+    .header(CONTENT_TYPE, content_type)
+    .body(Bytes::new())
+    .expect("valid response");
+  let head = Payload::from(build_response_bytes(response));
 
-        if head_only || len == 0 {
-          PreparedBody::Bytes(head)
-        } else {
-          PreparedBody::File {
-            head,
-            file: FileSlice::new(Arc::new(file), 0, len),
-          }
-        }
-      },
-      Ok(_) => PreparedBody::Bytes(Payload::from(error_response(
-        StatusCode::NOT_FOUND,
-      ))),
-      Err(error) => {
-        PreparedBody::Bytes(Payload::from(io_error_response(error)))
-      },
-    },
-    Err(error) => PreparedBody::Bytes(Payload::from(io_error_response(error))),
+  if head_only || len == 0 {
+    PreparedBody::Bytes(head)
+  } else {
+    PreparedBody::File { head, file: FileSlice::new(Arc::new(file), 0, len) }
   }
 }
 

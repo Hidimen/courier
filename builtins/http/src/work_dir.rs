@@ -1,6 +1,8 @@
 use std::{
+  fs::{File, Metadata},
   io,
   path::{Component, Path, PathBuf},
+  sync::{Arc, Mutex},
 };
 
 /// Errors produced while resolving a request path inside the work directory.
@@ -18,22 +20,26 @@ pub(crate) enum ResolveError {
 #[derive(Debug, Clone)]
 pub(crate) struct WorkDir {
   root: PathBuf,
+  canonical_root: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl WorkDir {
   /// Creates a work directory rooted at `root`.
   pub(crate) fn new(root: impl Into<PathBuf>) -> Self {
-    Self { root: root.into() }
+    Self { root: root.into(), canonical_root: Arc::new(Mutex::new(None)) }
   }
 
-  /// Resolves a decoded relative request path to a canonical file path.
-  ///
-  /// Parent and root components are rejected, directories fall back to
-  /// `index.html`, and the canonical target must stay inside the canonical
-  /// work directory.
-  pub(crate) async fn resolve(
-    &self, relative: &str,
-  ) -> Result<PathBuf, ResolveError> {
+  async fn canonical_root(&self) -> Result<PathBuf, ResolveError> {
+    if let Some(root) = self.canonical_root.lock().unwrap().clone() {
+      return Ok(root);
+    }
+
+    let root = fs::canonicalize(&self.root).await.map_err(map_io)?;
+    *self.canonical_root.lock().unwrap() = Some(root.clone());
+    Ok(root)
+  }
+
+  fn validate_relative(relative: &str) -> Result<PathBuf, ResolveError> {
     let mut rel = PathBuf::new();
     for component in Path::new(relative).components() {
       match component {
@@ -49,24 +55,43 @@ impl WorkDir {
       rel.push("index.html");
     }
 
-    let root = fs::canonicalize(&self.root).await.map_err(map_io)?;
-    let candidate = root.join(rel);
-    let metadata = fs::metadata(&candidate).await.map_err(map_io)?;
+    Ok(rel)
+  }
 
-    let candidate =
-      if metadata.is_dir() { candidate.join("index.html") } else { candidate };
-    let canonical = fs::canonicalize(&candidate).await.map_err(map_io)?;
+  /// Resolves a decoded relative request path to a canonical file path.
+  ///
+  /// Parent and root components are rejected, directories fall back to
+  /// `index.html`, and the canonical target must stay inside the canonical
+  /// work directory.
+  #[cfg(test)]
+  pub(crate) async fn resolve(
+    &self, relative: &str,
+  ) -> Result<PathBuf, ResolveError> {
+    let rel = Self::validate_relative(relative)?;
+    let root = self.canonical_root().await?;
+    let result = fs::run_blocking(move || resolve_in_root(&root, &rel))
+      .await
+      .map_err(ResolveError::Io)?;
+    result.map(|(path, _)| path)
+  }
 
-    if !canonical.starts_with(&root) {
-      return Err(ResolveError::Forbidden);
-    }
-
-    let metadata = fs::metadata(&canonical).await.map_err(map_io)?;
-    if !metadata.is_file() {
-      return Err(ResolveError::NotFound);
-    }
-
-    Ok(canonical)
+  /// Resolves `relative` and opens the target file in one blocking-pool task.
+  pub(crate) async fn resolve_and_open(
+    &self, relative: &str,
+  ) -> Result<(PathBuf, File, Metadata), ResolveError> {
+    let rel = Self::validate_relative(relative)?;
+    let root = self.canonical_root().await?;
+    fs::run_blocking(move || {
+      let (canonical, _) = resolve_in_root(&root, &rel)?;
+      let file = File::open(&canonical).map_err(map_io)?;
+      let metadata = file.metadata().map_err(map_io)?;
+      if !metadata.is_file() {
+        return Err(ResolveError::NotFound);
+      }
+      Ok((canonical, file, metadata))
+    })
+    .await
+    .map_err(ResolveError::Io)?
   }
 
   /// Returns the configured root path.
@@ -74,6 +99,32 @@ impl WorkDir {
   pub(crate) fn root(&self) -> &Path {
     &self.root
   }
+}
+
+fn resolve_in_root(
+  root: &Path, rel: &Path,
+) -> Result<(PathBuf, Metadata), ResolveError> {
+  let candidate = root.join(rel);
+  let mut canonical = std::fs::canonicalize(&candidate).map_err(map_io)?;
+  if !canonical.starts_with(root) {
+    return Err(ResolveError::Forbidden);
+  }
+
+  let mut metadata = std::fs::metadata(&canonical).map_err(map_io)?;
+  if metadata.is_dir() {
+    canonical =
+      std::fs::canonicalize(canonical.join("index.html")).map_err(map_io)?;
+    if !canonical.starts_with(root) {
+      return Err(ResolveError::Forbidden);
+    }
+    metadata = std::fs::metadata(&canonical).map_err(map_io)?;
+  }
+
+  if !metadata.is_file() {
+    return Err(ResolveError::NotFound);
+  }
+
+  Ok((canonical, metadata))
 }
 
 fn map_io(error: io::Error) -> ResolveError {
