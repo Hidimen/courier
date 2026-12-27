@@ -1,8 +1,9 @@
-use std::{collections::VecDeque, fmt, mem::take};
+use std::{collections::VecDeque, mem::take};
 
 use bytes::BytesMut;
+use thiserror::Error;
 
-use crate::Payload;
+use crate::{Payload, stream::FileSlice};
 
 /// The error returned when an atomic write does not fit in the remaining
 /// budget.
@@ -15,16 +16,15 @@ use crate::Payload;
 /// let mut output = Output::new(0);
 /// assert!(output.write_all(b"hello").is_err());
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("Output budget exceeded")]
 pub struct OutputFull;
 
-impl fmt::Display for OutputFull {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("output budget exceeded")
-  }
+#[derive(Debug)]
+pub enum OutputPart {
+  Payload(Payload),
+  File(FileSlice),
 }
-
-impl std::error::Error for OutputFull {}
 
 /// A buffer that collects the bytes a stream protocol wants to send.
 ///

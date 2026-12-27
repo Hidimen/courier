@@ -3,7 +3,7 @@ use std::{future::Future, net::SocketAddr, time::Instant};
 use crate::{
   CommandCell, CommandSender, Payload, TimerId,
   effect::Effects,
-  stream::{Output, OutputFull, close::CloseMode},
+  stream::{close::CloseMode, output::*},
 };
 
 pub struct Context<'a, C> {

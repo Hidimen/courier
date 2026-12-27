@@ -16,8 +16,9 @@ use protocol::{
   CommandCell, Payload, Spawner, Task, TimerId,
   effect::{Effect, Effects},
   stream::{
-    Context, Input, Output, StreamProtocol,
+    Context, Input, StreamProtocol,
     close::{self, CloseMode},
+    output::*,
   },
 };
 use sync::{CancellationToken, activity_tracker::ActivityTracker};

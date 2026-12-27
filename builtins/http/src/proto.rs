@@ -407,8 +407,8 @@ mod tests {
     CommandCell, Payload,
     effect::{Effect, Effects},
     stream::{
-      Output,
       close::{CloseMode, CloseReason},
+      output::*,
     },
   };
   use tokio::task::JoinHandle;
