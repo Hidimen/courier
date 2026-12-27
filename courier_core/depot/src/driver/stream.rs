@@ -459,8 +459,9 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
         !self.input_paused && !self.output_blocked && !self.read_done;
       if can_read {
         let input_size = P::INPUT_SIZE.max(1);
-        if self.buf.capacity() - self.buf.len() < input_size {
-          self.buf.reserve(input_size);
+        if self.buf.capacity() != input_size {
+          debug_assert!(self.buf.is_empty());
+          self.buf = BytesMut::with_capacity(input_size);
         }
       }
 
@@ -790,7 +791,10 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
 
 #[cfg(test)]
 mod tests {
-  use std::{sync::Arc, time::Duration};
+  use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+  };
 
   use protocol::{
     Payload, Protocol,
@@ -1087,5 +1091,63 @@ mod tests {
 
     assert_eq!(received, b"done");
     let _ = task.await;
+  }
+
+  #[tokio::test]
+  async fn input_chunks_never_exceed_input_size() {
+    struct ChunkProto {
+      stats: Arc<Mutex<(usize, usize)>>,
+    }
+
+    impl Protocol for ChunkProto {
+      type Command = ();
+      type Error = std::io::Error;
+      const NAME: &'static str = "test:input-chunks";
+    }
+
+    impl StreamProtocol for ChunkProto {
+      const INPUT_SIZE: usize = 1024;
+      const OUTPUT_SIZE: usize = 1024;
+
+      fn step(
+        &mut self, _ctx: &mut ProtoContext<'_, Self::Command>,
+        input: Input<Self::Command>,
+      ) -> Result<(), Self::Error> {
+        if let Input::Data(data) = input {
+          let mut stats = self.stats.lock().unwrap();
+          stats.0 += data.len();
+          stats.1 = stats.1.max(data.len());
+        }
+
+        Ok(())
+      }
+    }
+
+    let stats = Arc::new(Mutex::new((0_usize, 0_usize)));
+    let (mut client, server) = connected_pair().await;
+    let shutdown = CancellationToken::new();
+    let tracker = Arc::new(ActivityTracker::new());
+    let task = tokio::spawn({
+      let stats = Arc::clone(&stats);
+      async move {
+        drive_stream(
+          ChunkProto { stats },
+          shutdown,
+          tracker,
+          network::transport::tcp::TcpStream::new(server),
+        )
+        .await;
+      }
+    });
+
+    let payload = vec![b'x'; 5 * ChunkProto::INPUT_SIZE + 37];
+    client.write_all(&payload).await.unwrap();
+    client.shutdown().await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+
+    let (total, max_chunk) = *stats.lock().unwrap();
+    assert_eq!(total, payload.len());
+    assert!(max_chunk <= ChunkProto::INPUT_SIZE);
   }
 }

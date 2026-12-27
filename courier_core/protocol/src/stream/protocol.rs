@@ -6,11 +6,13 @@ use crate::{
 };
 
 pub trait StreamProtocol: Protocol {
-  /// Size of the per-connection input buffer in bytes.
+  /// Maximum number of bytes the stream driver reads in one read call.
   ///
-  /// The stream driver uses this as the initial read buffer capacity and as
-  /// the amount reserved whenever the buffer runs low. Must be greater than
-  /// zero.
+  /// The driver keeps its per-connection read buffer at exactly this size and
+  /// never grows it, so each [`Input::Data`] carries at most `INPUT_SIZE`
+  /// bytes. Must be greater than zero.
+  ///
+  /// [`Input::Data`]: crate::stream::Input::Data
   const INPUT_SIZE: usize = 16 * 1024;
 
   /// Maximum number of bytes the protocol may write in one step.

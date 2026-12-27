@@ -6,19 +6,20 @@ use crate::{
 };
 
 pub trait DatagramProtocol: Protocol {
-  /// Size of the per-socket input buffer in bytes.
+  /// Size of the fixed per-socket receive buffer in bytes.
   ///
-  /// The datagram driver uses this as the receive buffer size. Must be at
-  /// least the largest datagram the protocol expects to receive; larger
-  /// datagrams are truncated.
-  const INPUT_SIZE: usize;
+  /// The datagram driver never grows this buffer, so a single
+  /// `Input::Message` carries at most `INPUT_SIZE` bytes. Must be greater than
+  /// zero and at least the largest datagram the protocol expects to receive;
+  /// larger datagrams are truncated.
+  const INPUT_SIZE: usize = 1400;
 
   /// Maximum number of bytes the protocol may write in one step.
   ///
   /// The datagram driver builds the per-socket [`Output`] with this budget.
   ///
   /// [`Output`]: crate::datagram::Output
-  const OUTPUT_SIZE: usize;
+  const OUTPUT_SIZE: usize = 1400;
 
   fn step(
     &mut self, ctx: &mut Context<'_, Self::Command>,

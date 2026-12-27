@@ -120,9 +120,10 @@ pub trait ReadHalf: Send + Sync + Sized + 'static {
 
   /// Reads data from the read half into the unfilled capacity of `buf`.
   ///
-  /// The bytes are appended to `buf`; implementations should grow `buf` and
-  /// read into its spare capacity so callers can split off the new bytes
-  /// without copying them again.
+  /// The bytes are appended to `buf`; implementations must not grow `buf` and
+  /// must read into its existing spare capacity only, so callers control the
+  /// maximum read size by sizing `buf`. Callers can then split off the new
+  /// bytes without copying them again.
   fn read_buf(
     &mut self, buf: &mut bytes::BytesMut,
   ) -> impl Future<Output = Result<usize>> + Send;
