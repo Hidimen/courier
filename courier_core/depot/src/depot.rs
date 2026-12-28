@@ -6,6 +6,7 @@ use std::{
   time::Duration,
 };
 
+use driver::{drive_datagram, drive_stream};
 use extension::plugin::PluginManager;
 use host_abi::MetricsRegistration;
 use logger::{error, info};
@@ -17,9 +18,7 @@ use tokio::{task::JoinSet, time::sleep};
 use metrics::Monitor;
 
 use crate::{
-  BuildInfo, DatagramProvider, StreamProvider,
-  config::Config,
-  driver::{drive_datagram, drive_stream},
+  BuildInfo, DatagramProvider, StreamProvider, config::Config,
   metrics_service::MetricsService,
 };
 

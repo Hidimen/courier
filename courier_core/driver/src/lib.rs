@@ -6,6 +6,8 @@
 
 pub mod datagram;
 pub mod stream;
+#[doc(hidden)]
+pub mod timer;
 
 pub use datagram::drive_datagram;
 pub use stream::drive_stream;

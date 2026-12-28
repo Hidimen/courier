@@ -485,7 +485,7 @@ dependencies = [
 name = "depot"
 version = "0.1.0-alpha.3"
 dependencies = [
- "bytes",
+ "driver",
  "event",
  "extension",
  "host_abi",
@@ -520,6 +520,18 @@ checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags 2.13.2",
  "objc2",
+]
+
+[[package]]
+name = "driver"
+version = "0.1.0-alpha.3"
+dependencies = [
+ "bytes",
+ "logger",
+ "network",
+ "protocol",
+ "sync",
+ "tokio",
 ]
 
 [[package]]

@@ -10,8 +10,8 @@ license.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "time"] }
 thiserror.workspace = true
 marquage.workspace = true
-bytes.workspace = true
 
+driver = { path = "../driver" }
 network = { path = "../network" }
 protocol = { path = "../protocol" }
 logger = { path = "../logger" }
@@ -25,10 +25,6 @@ host_abi = { path = "../host_abi" }
 tokio-test = "0.4.5"
 pprof = { version = "0.14", features = ["flamegraph"] }
 socket2 = { version = "0.6.5", features = ["all"] }
-
-[[bench]]
-name = "timer_set"
-harness = false
 
 [[bench]]
 name = "poll_overhead"

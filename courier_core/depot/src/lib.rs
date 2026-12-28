@@ -49,12 +49,9 @@
 mod build_info;
 pub mod config;
 pub mod depot;
-pub(crate) mod driver;
 pub(crate) mod metrics_service;
 pub mod provider;
 mod signal;
-#[doc(hidden)]
-pub mod timer;
 
 pub use build_info::BuildInfo;
 pub use config::Config;

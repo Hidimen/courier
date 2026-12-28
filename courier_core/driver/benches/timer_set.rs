@@ -1,6 +1,6 @@
 //! Micro-benchmarks for the per-connection timer set.
 //!
-//! Run with `cargo bench -p depot --bench timer_set`.
+//! Run with `cargo bench -p driver --bench timer_set`.
 //!
 //! Timers are per connection and every operation is local to one task, so the
 //! per-operation numbers below are the whole story: there is no global lock
@@ -11,7 +11,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use depot::timer::TimerSet;
+use driver::timer::TimerSet;
 use protocol::TimerId;
 
 const SIZES: [usize; 5] = [1, 10, 100, 1_000, 10_000];

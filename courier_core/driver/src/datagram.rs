@@ -38,8 +38,7 @@ use crate::timer::TimerSet;
 /// back to the socket's local address for the events that have no sender
 /// (`Opened`, a timer fired before any datagram arrived).
 ///
-/// **Note**: the driver is crate-internal; a builtin reaches it through
-/// [`Depot::run_datagram`](crate::Depot::run_datagram).
+/// **Note**: a builtin reaches it through `Depot::run_datagram`.
 pub async fn drive_datagram<P: DatagramProtocol, T: DatagramTransport>(
   protocol: P, shutdown_token: CancellationToken, transport: T,
 ) {
