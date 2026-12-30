@@ -1,5 +1,5 @@
 use bytes::{Bytes, BytesMut};
-use http_base::{
+use http::{
   Extensions, HeaderMap, HeaderName, HeaderValue, Response as BaseResponse,
   StatusCode, Version,
   response::{Builder, Parts},
@@ -421,7 +421,7 @@ pub enum PreparedBody {
 
 #[cfg(test)]
 mod tests {
-  use http_base::StatusCode;
+  use http::StatusCode;
 
   use super::*;
 

@@ -1,4 +1,4 @@
-use http_base::{Response, StatusCode, Version, header::CONNECTION};
+use http::{Response, StatusCode, Version, header::CONNECTION};
 use thiserror::Error;
 
 /// Represents an error produced by the HTTP protocol.

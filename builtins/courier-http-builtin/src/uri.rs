@@ -1,4 +1,4 @@
-use http_base::Uri;
+use http::Uri;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RequestPath<'a> {

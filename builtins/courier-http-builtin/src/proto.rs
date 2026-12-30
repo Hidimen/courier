@@ -6,7 +6,7 @@ use std::{
 };
 
 use bytes::BytesMut;
-use http_base::{StatusCode, Uri};
+use http::{StatusCode, Uri};
 use httparse::{EMPTY_HEADER, Status};
 use protocol::{
   Payload, Protocol,

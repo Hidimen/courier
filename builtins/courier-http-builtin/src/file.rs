@@ -1,7 +1,7 @@
 use std::{io, path::Path, sync::Arc};
 
 use bytes::Bytes;
-use http_base::{
+use http::{
   StatusCode, Version,
   header::{CONTENT_LENGTH, CONTENT_TYPE},
 };
