@@ -23,12 +23,12 @@ use crate::{
   work_dir::WorkDir,
 };
 
-/// Maximum number of headers accepted in one request.
-const MAX_HEADERS: usize = 100;
-/// Maximum size of an incomplete request head kept in memory.
-const MAX_HEADER_SIZE: usize = 16 * 1024;
-/// Maximum total size of one request, including its body.
-const MAX_REQUEST_SIZE: usize = 1024 * 1024;
+/// Hard upper bound for the header scratch buffer allocated per parse.
+///
+/// The effective limit comes from [`Config::max_header_count`] and is clamped
+/// to this value so that an oversized configuration cannot overflow the stack.
+const MAX_HEADER_COUNT_CAP: usize = 128;
+
 /// Maximum number of file responses that may be prepared concurrently.
 ///
 /// Reading is paused while this many responses are awaited so that a large
@@ -134,17 +134,24 @@ impl HttpProtocol {
 
     let (method, path, version, headers, header_len, total) = {
       let base = self.buf.as_ref();
-      let mut header_buf = [EMPTY_HEADER; MAX_HEADERS];
-      let mut parser = httparse::Request::new(&mut header_buf);
+      let max_header_count =
+        self.config.max_header_count.clamp(1, MAX_HEADER_COUNT_CAP);
+      let mut header_buf = [EMPTY_HEADER; MAX_HEADER_COUNT_CAP];
+      let mut parser =
+        httparse::Request::new(&mut header_buf[..max_header_count]);
 
-      let header_len = match parser.parse(base)? {
-        Status::Partial => {
-          if base.len() > MAX_HEADER_SIZE {
+      let header_len = match parser.parse(base) {
+        Ok(Status::Complete(header_len)) => header_len,
+        Ok(Status::Partial) => {
+          if base.len() > self.config.max_header_size {
             return Err(HttpError::TooLarge);
           }
           return Ok(None);
         },
-        Status::Complete(header_len) => header_len,
+        Err(httparse::Error::TooManyHeaders) => {
+          return Err(HttpError::TooLarge);
+        },
+        Err(error) => return Err(error.into()),
       };
 
       let mut content_length = None;
@@ -170,7 +177,7 @@ impl HttpProtocol {
       let total = header_len
         .checked_add(content_length.unwrap_or(0))
         .ok_or(HttpError::TooLarge)?;
-      if total > MAX_REQUEST_SIZE {
+      if total > self.config.max_request_size {
         return Err(HttpError::TooLarge);
       }
       if base.len() < total {
@@ -922,5 +929,73 @@ mod tests {
 
     harness.finish_tasks().await;
     std::fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn rejects_requests_exceeding_header_count_limit() {
+    let mut proto = HttpProtocol::with_config(Config {
+      max_header_count: 2,
+      ..Default::default()
+    });
+    let output = feed_without_spawning(
+      &mut proto,
+      Input::Data(Payload::from_static(
+        b"GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n",
+      )),
+      1024,
+    );
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.starts_with("HTTP/1.1 431 "), "unexpected: {text}");
+  }
+
+  #[test]
+  fn rejects_request_headers_exceeding_header_size_limit() {
+    let mut proto = HttpProtocol::with_config(Config {
+      max_header_size: 16,
+      ..Default::default()
+    });
+    let output = feed_without_spawning(
+      &mut proto,
+      Input::Data(Payload::from_static(
+        b"GET / HTTP/1.1\r\nX-Long-Header: 0123456789\r\n",
+      )),
+      1024,
+    );
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.starts_with("HTTP/1.1 431 "), "unexpected: {text}");
+  }
+
+  #[test]
+  fn rejects_requests_exceeding_request_size_limit() {
+    let mut proto = HttpProtocol::with_config(Config {
+      max_request_size: 32,
+      ..Default::default()
+    });
+    let output = feed_without_spawning(
+      &mut proto,
+      Input::Data(Payload::from_static(
+        b"POST / HTTP/1.1\r\nContent-Length: 64\r\n\r\n",
+      )),
+      1024,
+    );
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.starts_with("HTTP/1.1 431 "), "unexpected: {text}");
+  }
+
+  #[test]
+  fn clamps_header_count_limit_to_hard_cap() {
+    let mut proto = HttpProtocol::with_config(Config {
+      max_header_count: usize::MAX,
+      ..Default::default()
+    });
+    let output = feed_without_spawning(
+      &mut proto,
+      Input::Data(Payload::from_static(
+        b"POST /echo HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+      )),
+      1024,
+    );
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected: {text}");
   }
 }

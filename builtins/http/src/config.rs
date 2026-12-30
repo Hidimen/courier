@@ -5,15 +5,31 @@ use marquage::{Map, Parse};
 /// Configuration of the HTTP builtin module.
 #[derive(Clone, Parse)]
 pub struct Config {
-  #[marquage(default_with = default_mime_types)]
-  pub mime_types: Map,
   #[marquage(default = ".")]
   pub work_dir: PathBuf,
+
+  #[marquage(default_with = default_mime_types)]
+  pub mime_types: Map,
+
+  #[marquage(default = 100)]
+  pub max_header_count: usize,
+  #[marquage(default = 4096)]
+  pub max_header_size: usize,
+  #[marquage(default = 1048576)]
+  pub max_request_size: usize,
 }
 
 impl Default for Config {
   fn default() -> Self {
-    Self { mime_types: default_mime_types(), work_dir: PathBuf::from(".") }
+    Self {
+      work_dir: PathBuf::from("."),
+
+      mime_types: default_mime_types(),
+
+      max_header_count: 100,
+      max_header_size: 4096,
+      max_request_size: 1048576,
+    }
   }
 }
 
