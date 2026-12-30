@@ -20,8 +20,8 @@ use std::{
   time::{Duration, Instant},
 };
 
+use courier_http_builtin::{HttpProvider, config::Config as HttpConfig};
 use depot::{Config as DepotConfig, Depot};
-use http::{HttpProvider, config::Config as HttpConfig};
 use tokio::{
   fs::File,
   io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},

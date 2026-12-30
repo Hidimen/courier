@@ -325,7 +325,7 @@ impl Response<()> {
   ///   .version(Version::HTTP_11)
   ///   .body(())
   ///   .unwrap();
-  /// let bytes = Response::from(inner).build_response_bytes_with_no_body();
+  /// let bytes = Response::from(inner).build_no_body_response();
   /// assert_eq!(&bytes[..], b"HTTP/1.1 204 No Content\r\n\r\n");
   /// ```
   pub fn build_no_body_response(self) -> Bytes {

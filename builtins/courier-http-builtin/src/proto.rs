@@ -5,7 +5,7 @@ use std::{
   task::{Poll, Waker},
 };
 
-use bytes::{Buf, BytesMut};
+use bytes::BytesMut;
 use http_base::{StatusCode, Uri};
 use httparse::{EMPTY_HEADER, Status};
 use protocol::{
@@ -40,7 +40,7 @@ const MAX_IN_FLIGHT: usize = 8;
 /// # Examples
 ///
 /// ```
-/// use http::{HttpCommand, file::PreparedBody};
+/// use http::{HttpCommand, response::PreparedBody};
 /// use protocol::Payload;
 ///
 /// let command = HttpCommand::FileResponse {
@@ -336,16 +336,12 @@ impl HttpProtocol {
       match self.parse_request() {
         Ok(Some(request)) => self.handle_request(&request, ctx),
         Ok(None) => break,
-        Err(e) => {
-          let mut bytes =
-            Response::from(e.into_response(())).build_no_body_response();
-          let len = ctx.write(&bytes);
-          if bytes.len() != len {
-            bytes.advance(len);
-            self.pending.push_back(ResponseSlot::Ready(PreparedBody::Bytes(
-              bytes.into(),
-            )));
-          }
+        Err(error) => {
+          self.respond(Payload::from(
+            Response::from(error.into_response(())).build_no_body_response(),
+          ));
+          self.buf.clear();
+          break;
         },
       }
     }

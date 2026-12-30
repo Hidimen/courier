@@ -52,9 +52,13 @@ fn serves_large_file_through_stream_driver() {
       let mut config = depot::Config::default();
       config.metrics.enabled = false;
       let mut depot = depot::Depot::new(server_root.clone(), &config).unwrap();
-      let http_config =
-        http::config::Config { work_dir: server_root, ..Default::default() };
-      depot.run_stream(addr, http::HttpProvider::new(http_config)).unwrap();
+      let http_config = courier_http_builtin::config::Config {
+        work_dir: server_root,
+        ..Default::default()
+      };
+      depot
+        .run_stream(addr, courier_http_builtin::HttpProvider::new(http_config))
+        .unwrap();
       ready_tx.send(()).unwrap();
       let _ = stop_rx.await;
       depot.cancellation_token().cancel();

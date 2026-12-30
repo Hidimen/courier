@@ -348,6 +348,40 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
+name = "courier-echo-builtin"
+version = "0.1.0"
+dependencies = [
+ "depot",
+ "event",
+ "extension",
+ "logger",
+ "marquage",
+ "network",
+ "protocol",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "courier-http-builtin"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "depot",
+ "event",
+ "extension",
+ "fs",
+ "http",
+ "httparse",
+ "logger",
+ "marquage",
+ "network",
+ "pprof",
+ "protocol",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "cpp_demangle"
 version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -539,20 +573,6 @@ name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
-
-[[package]]
-name = "echo"
-version = "0.1.0"
-dependencies = [
- "depot",
- "event",
- "extension",
- "logger",
- "marquage",
- "network",
- "protocol",
- "thiserror 2.0.21",
-]
 
 [[package]]
 name = "encoding_rs"
@@ -1778,26 +1798,6 @@ dependencies = [
 
 [[package]]
 name = "http"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "depot",
- "event",
- "extension",
- "fs",
- "http 1.6.0",
- "httparse",
- "logger",
- "marquage",
- "network",
- "pprof",
- "protocol",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
@@ -2964,11 +2964,11 @@ dependencies = [
  "chrono",
  "clap",
  "constants",
+ "courier-echo-builtin",
+ "courier-http-builtin",
  "depot",
- "echo",
  "event",
  "extension",
- "http 0.1.0",
  "logger",
  "marquage",
  "thiserror 2.0.21",

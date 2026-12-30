@@ -11,6 +11,12 @@ use extension::builtin::Registry;
 pub(crate) fn register_all(
   registry: &mut Registry<Depot>, config: &mut Config,
 ) {
-  echo::builtin_module_entry(registry, config.builtin("echo"));
-  http::builtin_module_entry(registry, config.builtin("http"));
+  courier_echo_builtin::builtin_module_entry(
+    registry,
+    config.builtin("courier-echo-builtin"),
+  );
+  courier_http_builtin::builtin_module_entry(
+    registry,
+    config.builtin("courier-http-builtin"),
+  );
 }
