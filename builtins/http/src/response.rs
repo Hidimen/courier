@@ -82,14 +82,12 @@ pub fn build_response_bytes_with_no_body(res: Response<()>) -> Bytes {
   );
   buf.extend_from_slice(b"\r\n");
 
-  // 按名称分组：Some(name) 开启新组，None 追加到当前组
   let mut current_name: Option<HeaderName> = None;
   let mut current_values: Vec<HeaderValue> = Vec::new();
 
   let flush =
     |name: &HeaderName, values: &mut Vec<HeaderValue>, buf: &mut BytesMut| {
       if name.as_str() == "set-cookie" {
-        // Set-Cookie 每条单独一行，不合并
         for v in values.drain(..) {
           buf.extend_from_slice(name.as_str().as_bytes());
           buf.extend_from_slice(b": ");
@@ -97,7 +95,6 @@ pub fn build_response_bytes_with_no_body(res: Response<()>) -> Bytes {
           buf.extend_from_slice(b"\r\n");
         }
       } else {
-        // 其余头用逗号合并
         buf.extend_from_slice(name.as_str().as_bytes());
         buf.extend_from_slice(b": ");
         for (i, v) in values.drain(..).enumerate() {

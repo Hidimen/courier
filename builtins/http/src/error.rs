@@ -1,3 +1,4 @@
+use http_base::{Response, StatusCode, Version, header::CONNECTION};
 use thiserror::Error;
 
 /// Represents an error produced by the HTTP protocol.
@@ -15,4 +16,35 @@ pub enum HttpError {
   /// A `Transfer-Encoding` header was received, which is not supported yet.
   #[error("unsupported Transfer-Encoding header")]
   UnsupportedTransferEncoding,
+}
+
+impl HttpError {
+  pub fn into_response<T>(&self, body: T) -> Response<T> {
+    match self {
+      Self::Parse(_) => Response::builder()
+        .status(StatusCode::BAD_REQUEST)
+        .version(Version::HTTP_11)
+        .header(CONNECTION, "close")
+        .body(body)
+        .unwrap(),
+      Self::InvalidContentLength => Response::builder()
+        .status(StatusCode::BAD_REQUEST)
+        .version(Version::HTTP_11)
+        .header(CONNECTION, "close")
+        .body(body)
+        .unwrap(),
+      Self::TooLarge => Response::builder()
+        .status(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
+        .version(Version::HTTP_11)
+        .header(CONNECTION, "close")
+        .body(body)
+        .unwrap(),
+      Self::UnsupportedTransferEncoding => Response::builder()
+        .status(StatusCode::NOT_IMPLEMENTED)
+        .version(Version::HTTP_11)
+        .header(CONNECTION, "close")
+        .body(body)
+        .unwrap(),
+    }
+  }
 }

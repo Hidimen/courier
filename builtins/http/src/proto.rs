@@ -5,7 +5,7 @@ use std::{
   task::{Poll, Waker},
 };
 
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 use http_base::{StatusCode, Uri};
 use httparse::{EMPTY_HEADER, Status};
 use protocol::{
@@ -18,6 +18,7 @@ use crate::{
   error::HttpError,
   file::{PreparedBody, echo_body, empty_response, serve_file},
   request::Request,
+  response::build_response_bytes_with_no_body,
   uri::{RequestPath, get_path},
   work_dir::WorkDir,
 };
@@ -228,7 +229,7 @@ impl HttpProtocol {
   /// Handles one request, enqueuing its response slot in request order.
   fn handle_request(
     &mut self, request: &Request, ctx: &mut Context<'_, HttpCommand>,
-  ) -> Result<(), HttpError> {
+  ) {
     match request.method() {
       "GET" | "HEAD" => {
         let head_only = request.method() == "HEAD";
@@ -251,17 +252,14 @@ impl HttpProtocol {
               .respond(Payload::from(empty_response(StatusCode::BAD_REQUEST)));
           },
         }
-        Ok(())
       },
       "POST" => {
         self.respond(Payload::from(echo_body(request.body())));
-        Ok(())
       },
       _ => {
         self.respond(Payload::from(empty_response(
           StatusCode::METHOD_NOT_ALLOWED,
         )));
-        Ok(())
       },
     }
   }
@@ -269,7 +267,7 @@ impl HttpProtocol {
   /// Stores a completed file response in its reserved slot.
   fn handle_command(
     &mut self, ctx: &mut Context<'_, HttpCommand>, command: HttpCommand,
-  ) -> Result<(), HttpError> {
+  ) {
     match command {
       HttpCommand::FileResponse { id, response } => {
         let slot = self.pending.iter_mut().find(|slot| {
@@ -287,7 +285,7 @@ impl HttpProtocol {
       self.read_paused = false;
     }
 
-    self.process_buffer(ctx)
+    self.process_buffer(ctx);
   }
 
   /// Writes as much pending response data as the current output budget allows.
@@ -336,14 +334,23 @@ impl HttpProtocol {
   }
 
   /// Parses every complete request currently buffered and queues responses.
-  fn process_buffer(
-    &mut self, ctx: &mut Context<'_, HttpCommand>,
-  ) -> Result<(), HttpError> {
+  fn process_buffer(&mut self, ctx: &mut Context<'_, HttpCommand>) {
     while self.in_flight < MAX_IN_FLIGHT {
-      let Some(request) = self.parse_request()? else {
-        break;
-      };
-      self.handle_request(&request, ctx)?;
+      match self.parse_request() {
+        Ok(Some(request)) => self.handle_request(&request, ctx),
+        Ok(None) => break,
+        Err(e) => {
+          let mut bytes =
+            build_response_bytes_with_no_body(e.into_response(()));
+          let len = ctx.write(&bytes);
+          if bytes.len() != len {
+            bytes.advance(len);
+            self.pending.push_back(ResponseSlot::Ready(PreparedBody::Bytes(
+              bytes.into(),
+            )));
+          }
+        },
+      }
     }
 
     if !self.read_paused && self.in_flight >= MAX_IN_FLIGHT {
@@ -354,8 +361,6 @@ impl HttpProtocol {
     if self.drain_output(ctx) && self.pending.is_empty() {
       ctx.flush();
     }
-
-    Ok(())
   }
 }
 
@@ -380,16 +385,21 @@ impl StreamProtocol for HttpProtocol {
     match input {
       Input::Opened => Ok(()),
       Input::Timer(_) => Ok(()),
-      Input::Command(command) => self.handle_command(ctx, command),
+      Input::Command(command) => {
+        self.handle_command(ctx, command);
+        Ok(())
+      },
       Input::Closed(_) => {
         // Requests that were already buffered when the peer closed its write
         // side must still be answered. Only an incomplete trailing request
         // stays in the buffer.
-        self.process_buffer(ctx)
+        self.process_buffer(ctx);
+        Ok(())
       },
       Input::Data(payload) => {
         self.buf.extend_from_slice(&payload);
-        self.process_buffer(ctx)
+        self.process_buffer(ctx);
+        Ok(())
       },
     }
   }
