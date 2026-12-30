@@ -16,3 +16,6 @@ coverage_output
 
 # Editor's settings
 .vscode
+
+# Dev docs
+dev_docs
