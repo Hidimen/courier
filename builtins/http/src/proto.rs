@@ -18,7 +18,7 @@ use crate::{
   error::HttpError,
   file::{PreparedBody, echo_body, empty_response, serve_file},
   request::Request,
-  response::build_response_bytes_with_no_body,
+  response::Response,
   uri::{RequestPath, get_path},
   work_dir::WorkDir,
 };
@@ -341,7 +341,7 @@ impl HttpProtocol {
         Ok(None) => break,
         Err(e) => {
           let mut bytes =
-            build_response_bytes_with_no_body(e.into_response(()));
+            Response::from(e.into_response(())).build_no_body_response();
           let len = ctx.write(&bytes);
           if bytes.len() != len {
             bytes.advance(len);

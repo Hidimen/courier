@@ -2,14 +2,14 @@ use std::{io, path::Path, sync::Arc};
 
 use bytes::Bytes;
 use http_base::{
-  Response, StatusCode, Version,
+  StatusCode, Version,
   header::{CONTENT_LENGTH, CONTENT_TYPE},
 };
 use marquage::Map;
 use protocol::{Payload, stream::FileSlice};
 
 use crate::{
-  response::{build_response_bytes, build_response_bytes_with_no_body},
+  response::Response,
   work_dir::{ResolveError, WorkDir},
 };
 
@@ -67,7 +67,7 @@ pub(crate) async fn serve_file(
     .header(CONTENT_TYPE, content_type)
     .body(Bytes::new())
     .expect("valid response");
-  let head = Payload::from(build_response_bytes(response));
+  let head = Payload::from(Response::from(response).build_response_bytes());
 
   if head_only || len == 0 {
     PreparedBody::Bytes(head)
@@ -85,7 +85,7 @@ pub(crate) fn echo_body(body: Bytes) -> Bytes {
     .header(CONTENT_LENGTH, len.to_string())
     .body(body)
     .expect("valid response");
-  build_response_bytes(response)
+  Response::from(response).build_response_bytes()
 }
 
 /// Builds a response with a status code and no body.
@@ -100,7 +100,7 @@ fn error_response(status: StatusCode) -> Bytes {
     .header(CONTENT_LENGTH, "0")
     .body(())
     .expect("valid response");
-  build_response_bytes_with_no_body(response)
+  Response::from(response).build_no_body_response()
 }
 
 fn resolve_error_response(error: ResolveError) -> Bytes {
