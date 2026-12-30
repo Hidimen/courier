@@ -16,9 +16,9 @@ use protocol::{
 use crate::{
   config::Config,
   error::HttpError,
-  file::{PreparedBody, echo_body, empty_response, serve_file},
+  file::{echo_body, empty_response, serve_file},
   request::Request,
-  response::Response,
+  response::{PreparedBody, Response, ResponseSlot},
   uri::{RequestPath, get_path},
   work_dir::WorkDir,
 };
@@ -51,7 +51,6 @@ const MAX_IN_FLIGHT: usize = 8;
 /// };
 /// assert!(matches!(command, HttpCommand::FileResponse { id: 0, .. }));
 /// ```
-#[doc(hidden)]
 #[derive(Debug)]
 pub enum HttpCommand {
   /// The prepared response for the file request `id`.
@@ -61,15 +60,6 @@ pub enum HttpCommand {
     /// The encoded headers and optional file slice.
     response: PreparedBody,
   },
-}
-
-/// A reserved position in the response order.
-#[derive(Debug)]
-enum ResponseSlot {
-  /// The response is ready to be written.
-  Ready(PreparedBody),
-  /// The response is still being prepared by the task `u64`.
-  Pending(u64),
 }
 
 /// The HTTP/1.1 stream protocol.

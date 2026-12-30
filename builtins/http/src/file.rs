@@ -9,24 +9,9 @@ use marquage::Map;
 use protocol::{Payload, stream::FileSlice};
 
 use crate::{
-  response::Response,
+  response::{PreparedBody, Response},
   work_dir::{ResolveError, WorkDir},
 };
-
-/// The body prepared for an HTTP file request.
-#[doc(hidden)]
-#[derive(Debug)]
-pub enum PreparedBody {
-  /// An in-memory response, including error responses and `HEAD` replies.
-  Bytes(Payload),
-  /// A response head followed by a file slice sent by the driver.
-  File {
-    /// The encoded response headers.
-    head: Payload,
-    /// The file range to send after `head`.
-    file: FileSlice,
-  },
-}
 
 /// Builds a response that serves a file below `work_dir`.
 ///

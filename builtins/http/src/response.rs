@@ -4,6 +4,7 @@ use http_base::{
   StatusCode, Version,
   response::{Builder, Parts},
 };
+use protocol::{Payload, stream::FileSlice};
 
 /// A wrapper around [`http_base::Response`] that exposes its accessors and
 /// encodes responses into wire bytes.
@@ -393,6 +394,29 @@ fn encode_head(parts: Parts) -> BytesMut {
 
   buf.extend_from_slice(b"\r\n");
   buf
+}
+
+/// A reserved position in the response order.
+#[derive(Debug)]
+pub(crate) enum ResponseSlot {
+  /// The response is ready to be written.
+  Ready(PreparedBody),
+  /// The response is still being prepared by the task `u64`.
+  Pending(u64),
+}
+
+/// The body prepared for an HTTP file request.
+#[derive(Debug)]
+pub enum PreparedBody {
+  /// An in-memory response, including error responses and `HEAD` replies.
+  Bytes(Payload),
+  /// A response head followed by a file slice sent by the driver.
+  File {
+    /// The encoded response headers.
+    head: Payload,
+    /// The file range to send after `head`.
+    file: FileSlice,
+  },
 }
 
 #[cfg(test)]

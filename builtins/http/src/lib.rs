@@ -8,6 +8,7 @@ pub mod uri;
 mod work_dir;
 
 pub use proto::{HttpCommand, HttpProtocol};
+pub use response::Response;
 
 // ======================= Register ======================= //
 use std::sync::Arc;
