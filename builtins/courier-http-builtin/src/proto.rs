@@ -10,15 +10,15 @@ use http::{StatusCode, Uri};
 use httparse::{EMPTY_HEADER, Status};
 use protocol::{
   Payload, Protocol,
-  stream::{Context, Input, StreamProtocol},
+  stream::{Context, Input, StreamProtocol, close::CloseMode},
 };
 
 use crate::{
   config::Config,
   error::HttpError,
-  file::{echo_body, empty_response, serve_file},
+  file::serve_file,
   request::Request,
-  response::{PreparedBody, Response, ResponseSlot},
+  response::{PreparedBody, Response, empty_response},
   uri::{RequestPath, get_path},
   work_dir::WorkDir,
 };
@@ -39,8 +39,8 @@ const MAX_IN_FLIGHT: usize = 8;
 ///
 /// # Examples
 ///
-/// ```
-/// use http::{HttpCommand, response::PreparedBody};
+/// ```no_run
+/// use courier_http_builtin::{HttpCommand, response::PreparedBody};
 /// use protocol::Payload;
 ///
 /// let command = HttpCommand::FileResponse {
@@ -60,6 +60,15 @@ pub enum HttpCommand {
     /// The encoded headers and optional file slice.
     response: PreparedBody,
   },
+}
+
+/// A reserved position in the response order.
+#[derive(Debug)]
+enum ResponseSlot {
+  /// The response is ready to be written.
+  Ready(PreparedBody),
+  /// The response is still being prepared by the task `u64`.
+  Pending(u64),
 }
 
 /// The HTTP/1.1 stream protocol.
@@ -93,7 +102,7 @@ impl HttpProtocol {
   /// # Examples
   ///
   /// ```no_run
-  /// use http::{HttpProtocol, config::Config};
+  /// use courier_http_builtin::{HttpProtocol, config::Config};
   ///
   /// let protocol = HttpProtocol::with_config(Config::default());
   /// # let _ = protocol;
@@ -122,86 +131,28 @@ impl HttpProtocol {
       return Ok(None);
     }
 
-    let (method, path, version, headers, header_len, total) = {
-      let base = self.buf.as_ref();
-      let max_header_count =
-        self.config.max_header_count.clamp(1, MAX_HEADER_COUNT_CAP);
-      let mut header_buf = [EMPTY_HEADER; MAX_HEADER_COUNT_CAP];
-      let mut parser =
-        httparse::Request::new(&mut header_buf[..max_header_count]);
-
-      let header_len = match parser.parse(base) {
-        Ok(Status::Complete(header_len)) => header_len,
-        Ok(Status::Partial) => {
-          if base.len() > self.config.max_header_size {
-            return Err(HttpError::TooLarge);
-          }
-          return Ok(None);
-        },
-        Err(httparse::Error::TooManyHeaders) => {
-          return Err(HttpError::TooLarge);
-        },
-        Err(error) => return Err(error.into()),
-      };
-
-      let mut content_length = None;
-      for header in parser.headers.iter() {
-        if header.name.eq_ignore_ascii_case("transfer-encoding") {
-          // Chunked and other streaming transfer encodings are not supported.
-          return Err(HttpError::UnsupportedTransferEncoding);
-        }
-
-        if header.name.eq_ignore_ascii_case("content-length") {
-          if content_length.is_some() {
-            return Err(HttpError::InvalidContentLength);
-          }
-
-          let value = std::str::from_utf8(header.value)
-            .map_err(|_| HttpError::InvalidContentLength)?
-            .trim();
-          content_length =
-            Some(value.parse().map_err(|_| HttpError::InvalidContentLength)?);
-        }
-      }
-
-      let total = header_len
-        .checked_add(content_length.unwrap_or(0))
-        .ok_or(HttpError::TooLarge)?;
-      if total > self.config.max_request_size {
-        return Err(HttpError::TooLarge);
-      }
-      if base.len() < total {
-        return Ok(None);
-      }
-
-      let method = range_of(base, parser.method.unwrap_or_default().as_bytes());
-      let path = range_of(base, parser.path.unwrap_or_default().as_bytes());
-      let headers = parser
-        .headers
-        .iter()
-        .map(|header| {
-          (range_of(base, header.name.as_bytes()), range_of(base, header.value))
-        })
-        .collect::<Vec<_>>();
-      let version = parser.version.unwrap_or(1);
-
-      (method, path, version, headers, header_len, total)
+    let Some(head) = parse_head(&self.buf, &self.config)? else {
+      return Ok(None);
     };
-
-    let bytes = self.buf.split_to(total).freeze();
+    let bytes = self.buf.split_to(head.total).freeze();
     Ok(Some(Request::new(
       bytes,
-      method,
-      path,
-      version,
-      headers,
-      header_len..total,
+      head.method,
+      head.path,
+      head.version,
+      head.headers,
+      head.header_len..head.total,
     )))
   }
 
   /// Queues an immediately available response.
   fn respond(&mut self, response: Payload) {
     self.pending.push_back(ResponseSlot::Ready(PreparedBody::Bytes(response)));
+  }
+
+  /// Queues an empty response with the given status code.
+  fn respond_status(&mut self, status: StatusCode) {
+    self.respond(Payload::from(empty_response(status)));
   }
 
   /// Starts preparing a file response in a detached task.
@@ -228,72 +179,67 @@ impl HttpProtocol {
     &mut self, request: &Request, ctx: &mut Context<'_, HttpCommand>,
   ) {
     match request.method() {
-      "GET" | "HEAD" => {
-        let head_only = request.method() == "HEAD";
-        match request.path().parse::<Uri>() {
-          Ok(uri) => match get_path(&uri) {
-            RequestPath::Index => {
-              self.start_file_response(String::new(), head_only, ctx);
-            },
-            RequestPath::Concrete(path) => {
-              self.start_file_response(path.to_owned(), head_only, ctx);
-            },
-            RequestPath::Asterisk => {
-              self.respond(Payload::from(empty_response(
-                StatusCode::BAD_REQUEST,
-              )));
-            },
-          },
-          Err(_) => {
-            self
-              .respond(Payload::from(empty_response(StatusCode::BAD_REQUEST)));
-          },
-        }
-      },
-      "POST" => {
-        self.respond(Payload::from(echo_body(request.body())));
-      },
-      _ => {
-        self.respond(Payload::from(empty_response(
-          StatusCode::METHOD_NOT_ALLOWED,
-        )));
-      },
+      "GET" | "HEAD" => self.handle_file_request(request, ctx),
+      _ => self.respond_status(StatusCode::METHOD_NOT_ALLOWED),
     }
+  }
+
+  /// Starts serving the file targeted by a `GET` or `HEAD` request.
+  fn handle_file_request(
+    &mut self, request: &Request, ctx: &mut Context<'_, HttpCommand>,
+  ) {
+    let Ok(uri) = request.path().parse::<Uri>() else {
+      self.respond_status(StatusCode::BAD_REQUEST);
+      return;
+    };
+
+    let target = match get_path(&uri) {
+      RequestPath::Index => String::new(),
+      RequestPath::Concrete(path) => path.to_owned(),
+      RequestPath::Asterisk => {
+        self.respond_status(StatusCode::BAD_REQUEST);
+        return;
+      },
+    };
+
+    let head_only = request.method() == "HEAD";
+    self.start_file_response(target, head_only, ctx);
   }
 
   /// Stores a completed file response in its reserved slot.
   fn handle_command(
     &mut self, ctx: &mut Context<'_, HttpCommand>, command: HttpCommand,
   ) {
-    match command {
-      HttpCommand::FileResponse { id, response } => {
-        let slot = self.pending.iter_mut().find(|slot| {
-          matches!(slot, ResponseSlot::Pending(waiting) if *waiting == id)
-        });
-        if let Some(slot) = slot {
-          *slot = ResponseSlot::Ready(response);
-          self.in_flight -= 1;
-        }
-      },
-    }
+    let HttpCommand::FileResponse { id, response } = command;
+    self.complete_file_response(id, response);
+    self.resume_read_if_needed(ctx);
+    self.process_buffer(ctx);
+  }
 
+  /// Fills the pending slot `id` with the completed `response`.
+  fn complete_file_response(&mut self, id: u64, response: PreparedBody) {
+    let slot = self.pending.iter_mut().find(
+      |slot| matches!(slot, ResponseSlot::Pending(waiting) if *waiting == id),
+    );
+    if let Some(slot) = slot {
+      *slot = ResponseSlot::Ready(response);
+      self.in_flight -= 1;
+    }
+  }
+
+  /// Resumes reading once the in-flight limit is no longer reached.
+  fn resume_read_if_needed(&mut self, ctx: &mut Context<'_, HttpCommand>) {
     if self.read_paused && self.in_flight < MAX_IN_FLIGHT {
       ctx.resume_read();
       self.read_paused = false;
     }
-
-    self.process_buffer(ctx);
   }
 
   /// Writes as much pending response data as the current output budget allows.
   fn drain_output(&mut self, ctx: &mut Context<'_, HttpCommand>) -> bool {
     let mut wrote = false;
 
-    while let Some(front) = self.pending.front_mut() {
-      let ResponseSlot::Ready(body) = front else {
-        break;
-      };
-
+    while let Some(ResponseSlot::Ready(body)) = self.pending.front_mut() {
       match body {
         PreparedBody::Bytes(payload) => {
           if ctx.write_bytes(payload) == 0 {
@@ -312,10 +258,9 @@ impl HttpProtocol {
             }
 
             wrote = true;
-          }
-
-          if !head.is_empty() {
-            break;
+            if !head.is_empty() {
+              break;
+            }
           }
 
           let file = file.clone();
@@ -332,36 +277,47 @@ impl HttpProtocol {
 
   /// Parses every complete request currently buffered and queues responses.
   fn process_buffer(&mut self, ctx: &mut Context<'_, HttpCommand>) {
+    self.parse_buffered_requests(ctx);
+    self.update_read_pause(ctx);
+    self.drain_and_flush(ctx);
+  }
+
+  /// Parses buffered requests until input is incomplete or the limit is hit.
+  fn parse_buffered_requests(&mut self, ctx: &mut Context<'_, HttpCommand>) {
     while self.in_flight < MAX_IN_FLIGHT {
       match self.parse_request() {
         Ok(Some(request)) => self.handle_request(&request, ctx),
         Ok(None) => break,
         Err(error) => {
-          self.respond(Payload::from(
-            Response::from(error.into_response(())).build_no_body_response(),
-          ));
+          self.respond_error(error);
           self.buf.clear();
           break;
         },
       }
     }
+  }
 
+  /// Queues the encoded error response for a malformed request.
+  fn respond_error(&mut self, error: HttpError) {
+    let response =
+      Response::from(error.into_response(())).build_no_body_response();
+    self.respond(Payload::from(response));
+  }
+
+  /// Pauses reading while the in-flight response limit is reached.
+  fn update_read_pause(&mut self, ctx: &mut Context<'_, HttpCommand>) {
     if !self.read_paused && self.in_flight >= MAX_IN_FLIGHT {
       ctx.pause_read();
       self.read_paused = true;
     }
+  }
 
+  /// Drains pending responses and flushes when the queue becomes empty.
+  fn drain_and_flush(&mut self, ctx: &mut Context<'_, HttpCommand>) {
     if self.drain_output(ctx) && self.pending.is_empty() {
       ctx.flush();
     }
   }
-}
-
-/// Computes the byte range of `part` relative to `base`.
-fn range_of(base: &[u8], part: &[u8]) -> Range<usize> {
-  // SAFETY: `httparse` returns slices that point into `base`.
-  let start = unsafe { part.as_ptr().offset_from(base.as_ptr()) } as usize;
-  start..start + part.len()
 }
 
 impl Protocol for HttpProtocol {
@@ -387,6 +343,7 @@ impl StreamProtocol for HttpProtocol {
         // side must still be answered. Only an incomplete trailing request
         // stays in the buffer.
         self.process_buffer(ctx);
+        ctx.close(CloseMode::Graceful);
         Ok(())
       },
       Input::Data(payload) => {
@@ -422,6 +379,100 @@ impl StreamProtocol for HttpProtocol {
   }
 }
 
+/// A parsed request head and the total number of bytes it occupies.
+struct ParsedHead {
+  method: Range<usize>,
+  path: Range<usize>,
+  version: u8,
+  headers: Vec<(Range<usize>, Range<usize>)>,
+  header_len: usize,
+  total: usize,
+}
+
+/// Parses the request head and determines its total length including body.
+fn parse_head(
+  base: &[u8], config: &Config,
+) -> Result<Option<ParsedHead>, HttpError> {
+  let max_header_count = config.max_header_count.clamp(1, MAX_HEADER_COUNT_CAP);
+  let mut header_buf = [EMPTY_HEADER; MAX_HEADER_COUNT_CAP];
+  let mut parser = httparse::Request::new(&mut header_buf[..max_header_count]);
+
+  let header_len = match parser.parse(base) {
+    Ok(Status::Complete(header_len)) => header_len,
+    Ok(Status::Partial) => {
+      if base.len() > config.max_header_size {
+        return Err(HttpError::TooLarge);
+      }
+      return Ok(None);
+    },
+    Err(httparse::Error::TooManyHeaders) => return Err(HttpError::TooLarge),
+    Err(error) => return Err(error.into()),
+  };
+
+  let body_len = parse_content_length(parser.headers)?;
+  let total = header_len.checked_add(body_len).ok_or(HttpError::TooLarge)?;
+  if total > config.max_request_size {
+    return Err(HttpError::TooLarge);
+  }
+  if base.len() < total {
+    return Ok(None);
+  }
+
+  let method = range_of(base, parser.method.unwrap_or_default().as_bytes());
+  let path = range_of(base, parser.path.unwrap_or_default().as_bytes());
+  let headers = parser
+    .headers
+    .iter()
+    .map(|header| {
+      (range_of(base, header.name.as_bytes()), range_of(base, header.value))
+    })
+    .collect();
+
+  Ok(Some(ParsedHead {
+    method,
+    path,
+    version: parser.version.unwrap_or(1),
+    headers,
+    header_len,
+    total,
+  }))
+}
+
+/// Extracts the body length declared by the request headers.
+fn parse_content_length(
+  headers: &[httparse::Header<'_>],
+) -> Result<usize, HttpError> {
+  let mut content_length: Option<usize> = None;
+  for header in headers {
+    if header.name.eq_ignore_ascii_case("transfer-encoding") {
+      // Chunked and other streaming transfer encodings are not supported.
+      return Err(HttpError::UnsupportedTransferEncoding);
+    }
+
+    if !header.name.eq_ignore_ascii_case("content-length") {
+      continue;
+    }
+
+    if content_length.is_some() {
+      return Err(HttpError::InvalidContentLength);
+    }
+
+    let value = std::str::from_utf8(header.value)
+      .map_err(|_| HttpError::InvalidContentLength)?
+      .trim();
+    content_length =
+      Some(value.parse().map_err(|_| HttpError::InvalidContentLength)?);
+  }
+  Ok(content_length.unwrap_or(0))
+}
+
+/// Computes the byte range of `part` relative to `base`.
+fn range_of(base: &[u8], part: &[u8]) -> Range<usize> {
+  // SAFETY: `httparse` returns slices that point into `base`.
+  let start = unsafe { part.as_ptr().offset_from(base.as_ptr()) } as usize;
+  start..start + part.len()
+}
+
 #[cfg(test)]
 mod tests {
   use std::{
@@ -432,6 +483,8 @@ mod tests {
     time::Instant,
   };
 
+  use bytes::Bytes;
+  use http::{StatusCode, Version, header::CONTENT_LENGTH};
   use protocol::{
     CommandCell, Payload,
     effect::{Effect, Effects},
@@ -624,8 +677,9 @@ mod tests {
       Input::Data(Payload::from_static(b"\nhello")),
       1024,
     );
-    assert!(second.starts_with(b"HTTP/1.1 200 OK\r\n"));
-    assert!(second.ends_with(b"hello"));
+    let text = String::from_utf8(second).unwrap();
+    assert!(text.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+    assert_eq!(text.matches("HTTP/1.1 ").count(), 1);
   }
 
   #[test]
@@ -641,24 +695,25 @@ mod tests {
     );
     let text = String::from_utf8(out).unwrap();
 
-    assert_eq!(text.matches("HTTP/1.1 200 OK\r\n").count(), 2);
-    assert!(text.contains("\r\n\r\naHTTP/1.1 200 OK\r\n"));
-    assert!(text.ends_with("\r\n\r\nb"));
+    assert_eq!(text.matches("HTTP/1.1 405 Method Not Allowed\r\n").count(), 2);
+    assert_eq!(text.matches("HTTP/1.1 ").count(), 2);
   }
 
   #[test]
   fn drains_response_larger_than_output_budget_through_poll() {
-    let mut proto = HttpProtocol::new();
     let body = vec![b'x'; 4096];
-    let mut request =
-      format!("POST /echo HTTP/1.1\r\nContent-Length: {}\r\n\r\n", body.len())
-        .into_bytes();
-    request.extend_from_slice(&body);
+    let response = Response::builder()
+      .status(StatusCode::OK)
+      .version(Version::HTTP_11)
+      .header(CONTENT_LENGTH, body.len().to_string())
+      .body(Bytes::from(body))
+      .unwrap();
+    let expected = Response::from(response).build_response_bytes().to_vec();
 
-    let mut received =
-      feed_without_spawning(&mut proto, Input::Data(request.into()), 128);
-    assert_eq!(received.len(), 128);
+    let mut proto = HttpProtocol::new();
+    proto.respond(Payload::from(expected.clone()));
 
+    let mut received = Vec::new();
     for _ in 0..100 {
       let (chunk, polled) = poll_once(&mut proto, 128);
       received.extend_from_slice(&chunk);
@@ -669,10 +724,6 @@ mod tests {
       }
     }
 
-    let header =
-      format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
-    let mut expected = header.into_bytes();
-    expected.extend_from_slice(&body);
     assert_eq!(received, expected);
   }
 
@@ -977,11 +1028,11 @@ mod tests {
     let output = feed_without_spawning(
       &mut proto,
       Input::Data(Payload::from_static(
-        b"POST /echo HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+        b"PUT / HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
       )),
       1024,
     );
     let text = String::from_utf8(output).unwrap();
-    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected: {text}");
+    assert!(text.starts_with("HTTP/1.1 405 "), "unexpected: {text}");
   }
 }

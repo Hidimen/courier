@@ -2,19 +2,20 @@ use bytes::{Bytes, BytesMut};
 use http::{
   Extensions, HeaderMap, HeaderName, HeaderValue, Response as BaseResponse,
   StatusCode, Version,
+  header::CONTENT_LENGTH,
   response::{Builder, Parts},
 };
 use protocol::{Payload, stream::FileSlice};
 
-/// A wrapper around [`http_base::Response`] that exposes its accessors and
+/// A wrapper around [`http::Response`] that exposes its accessors and
 /// encodes responses into wire bytes.
 ///
 /// # Examples
 ///
 /// ```
 /// use bytes::Bytes;
-/// use http::response::Response;
-/// use http_base::{StatusCode, Version};
+/// use courier_http_builtin::response::Response;
+/// use http::{StatusCode, Version};
 ///
 /// let response = Response::from(
 ///   Response::builder()
@@ -36,8 +37,8 @@ impl Response<()> {
   /// # Examples
   ///
   /// ```
-  /// use http::response::Response;
-  /// use http_base::StatusCode;
+  /// use courier_http_builtin::response::Response;
+  /// use http::StatusCode;
   ///
   /// let response = Response::from(
   ///   Response::builder().status(StatusCode::CREATED).body(()).unwrap(),
@@ -55,8 +56,8 @@ impl<B> Response<B> {
   /// # Examples
   ///
   /// ```
-  /// use http::response::Response;
-  /// use http_base::StatusCode;
+  /// use courier_http_builtin::response::Response;
+  /// use http::StatusCode;
   ///
   /// let response = Response::new(());
   /// assert_eq!(response.status(), StatusCode::OK);
@@ -70,10 +71,10 @@ impl<B> Response<B> {
   /// # Examples
   ///
   /// ```
-  /// use http::response::Response;
-  /// use http_base::StatusCode;
+  /// use courier_http_builtin::response::Response;
+  /// use http::StatusCode;
   ///
-  /// let (mut parts, _) = http_base::Response::new(()).into_parts();
+  /// let (mut parts, _) = http::Response::new(()).into_parts();
   /// parts.status = StatusCode::ACCEPTED;
   /// let response = Response::from_parts(parts, ());
   /// assert_eq!(response.status(), StatusCode::ACCEPTED);
@@ -87,8 +88,8 @@ impl<B> Response<B> {
   /// # Examples
   ///
   /// ```
-  /// use http::response::Response;
-  /// use http_base::StatusCode;
+  /// use courier_http_builtin::response::Response;
+  /// use http::StatusCode;
   ///
   /// assert_eq!(Response::new(()).status(), StatusCode::OK);
   /// ```
@@ -101,8 +102,8 @@ impl<B> Response<B> {
   /// # Examples
   ///
   /// ```
-  /// use http::response::Response;
-  /// use http_base::StatusCode;
+  /// use courier_http_builtin::response::Response;
+  /// use http::StatusCode;
   ///
   /// let mut response = Response::new(());
   /// *response.status_mut() = StatusCode::NOT_FOUND;
@@ -117,8 +118,8 @@ impl<B> Response<B> {
   /// # Examples
   ///
   /// ```
-  /// use http::response::Response;
-  /// use http_base::Version;
+  /// use courier_http_builtin::response::Response;
+  /// use http::Version;
   ///
   /// assert_eq!(Response::new(()).version(), Version::HTTP_11);
   /// ```
@@ -131,8 +132,8 @@ impl<B> Response<B> {
   /// # Examples
   ///
   /// ```
-  /// use http::response::Response;
-  /// use http_base::Version;
+  /// use courier_http_builtin::response::Response;
+  /// use http::Version;
   ///
   /// let mut response = Response::new(());
   /// *response.version_mut() = Version::HTTP_10;
@@ -147,7 +148,7 @@ impl<B> Response<B> {
   /// # Examples
   ///
   /// ```
-  /// use http::response::Response;
+  /// use courier_http_builtin::response::Response;
   ///
   /// let response = Response::new(());
   /// assert!(response.headers().is_empty());
@@ -161,8 +162,8 @@ impl<B> Response<B> {
   /// # Examples
   ///
   /// ```
-  /// use http::response::Response;
-  /// use http_base::{HeaderName, HeaderValue};
+  /// use courier_http_builtin::response::Response;
+  /// use http::{HeaderName, HeaderValue};
   ///
   /// let mut response = Response::new(());
   /// response
@@ -179,7 +180,7 @@ impl<B> Response<B> {
   /// # Examples
   ///
   /// ```
-  /// use http::response::Response;
+  /// use courier_http_builtin::response::Response;
   ///
   /// let response = Response::new(());
   /// assert!(response.extensions().get::<u32>().is_none());
@@ -193,7 +194,7 @@ impl<B> Response<B> {
   /// # Examples
   ///
   /// ```
-  /// use http::response::Response;
+  /// use courier_http_builtin::response::Response;
   ///
   /// let mut response = Response::new(());
   /// response.extensions_mut().insert(7_u32);
@@ -208,7 +209,7 @@ impl<B> Response<B> {
   /// # Examples
   ///
   /// ```
-  /// use http::response::Response;
+  /// use courier_http_builtin::response::Response;
   ///
   /// let response = Response::new(5_u32);
   /// assert_eq!(*response.body(), 5);
@@ -222,7 +223,7 @@ impl<B> Response<B> {
   /// # Examples
   ///
   /// ```
-  /// use http::response::Response;
+  /// use courier_http_builtin::response::Response;
   ///
   /// let mut response = Response::new(5_u32);
   /// *response.body_mut() = 7;
@@ -237,7 +238,7 @@ impl<B> Response<B> {
   /// # Examples
   ///
   /// ```
-  /// use http::response::Response;
+  /// use courier_http_builtin::response::Response;
   ///
   /// assert_eq!(Response::new(5_u32).into_body(), 5);
   /// ```
@@ -250,8 +251,8 @@ impl<B> Response<B> {
   /// # Examples
   ///
   /// ```
-  /// use http::response::Response;
-  /// use http_base::StatusCode;
+  /// use courier_http_builtin::response::Response;
+  /// use http::StatusCode;
   ///
   /// let (parts, body) = Response::new(5_u32).into_parts();
   /// assert_eq!(parts.status, StatusCode::OK);
@@ -266,7 +267,7 @@ impl<B> Response<B> {
   /// # Examples
   ///
   /// ```
-  /// use http::response::Response;
+  /// use courier_http_builtin::response::Response;
   ///
   /// let mapped = Response::new(2_u32).map(|body| body * 2);
   /// assert_eq!(mapped.into_body(), 4);
@@ -292,10 +293,10 @@ impl Response<Bytes> {
   ///
   /// ```
   /// use bytes::Bytes;
-  /// use http::response::Response;
-  /// use http_base::{StatusCode, Version};
+  /// use courier_http_builtin::response::Response;
+  /// use http::{StatusCode, Version};
   ///
-  /// let inner = http_base::Response::builder()
+  /// let inner = http::Response::builder()
   ///   .status(StatusCode::OK)
   ///   .version(Version::HTTP_11)
   ///   .body(Bytes::from_static(b"hello"))
@@ -317,10 +318,10 @@ impl Response<()> {
   /// # Examples
   ///
   /// ```
-  /// use http::response::Response;
-  /// use http_base::{StatusCode, Version};
+  /// use courier_http_builtin::response::Response;
+  /// use http::{StatusCode, Version};
   ///
-  /// let inner = http_base::Response::builder()
+  /// let inner = http::Response::builder()
   ///   .status(StatusCode::NO_CONTENT)
   ///   .version(Version::HTTP_11)
   ///   .body(())
@@ -396,13 +397,15 @@ fn encode_head(parts: Parts) -> BytesMut {
   buf
 }
 
-/// A reserved position in the response order.
-#[derive(Debug)]
-pub(crate) enum ResponseSlot {
-  /// The response is ready to be written.
-  Ready(PreparedBody),
-  /// The response is still being prepared by the task `u64`.
-  Pending(u64),
+/// Encodes an empty response with `status` and a zero `Content-Length`.
+pub(crate) fn empty_response(status: StatusCode) -> Bytes {
+  let response = Response::builder()
+    .status(status)
+    .version(Version::HTTP_11)
+    .header(CONTENT_LENGTH, "0")
+    .body(())
+    .expect("valid response");
+  Response::from(response).build_no_body_response()
 }
 
 /// The body prepared for an HTTP file request.

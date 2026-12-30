@@ -1,6 +1,7 @@
 pub mod config;
 pub mod error;
-pub mod file;
+mod file;
+mod mime;
 mod proto;
 pub mod request;
 pub mod response;
@@ -29,7 +30,7 @@ impl HttpProvider {
   /// # Examples
   ///
   /// ```no_run
-  /// use http::{HttpProvider, config::Config};
+  /// use courier_http_builtin::{HttpProvider, config::Config};
   ///
   /// let provider = HttpProvider::new(Config::default());
   /// # let _ = provider;
@@ -60,8 +61,8 @@ pub struct Http;
 /// use extension::builtin::Registry;
 ///
 /// let mut registry = Registry::<Depot>::new();
-/// let config = http::config::Config::default();
-/// http::builtin_module_entry(&mut registry, config);
+/// let config = courier_http_builtin::config::Config::default();
+/// courier_http_builtin::builtin_module_entry(&mut registry, config);
 /// ```
 pub fn builtin_module_entry(
   registry: &mut Registry<Depot>, config: config::Config,

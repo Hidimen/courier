@@ -1,4 +1,4 @@
-use std::{io, path::Path, sync::Arc};
+use std::{io, sync::Arc};
 
 use bytes::Bytes;
 use http::{
@@ -9,7 +9,9 @@ use marquage::Map;
 use protocol::{Payload, stream::FileSlice};
 
 use crate::{
-  response::{PreparedBody, Response},
+  mime::mime_type,
+  response::{PreparedBody, Response, empty_response},
+  uri::decode_percent,
   work_dir::{ResolveError, WorkDir},
 };
 
@@ -24,14 +26,14 @@ pub(crate) async fn serve_file(
   let path = match decode_percent(target) {
     Some(path) => path,
     None => {
-      return PreparedBody::Bytes(Payload::from(error_response(
+      return PreparedBody::Bytes(Payload::from(empty_response(
         StatusCode::BAD_REQUEST,
       )));
     },
   };
 
   if path.as_bytes().contains(&0) {
-    return PreparedBody::Bytes(Payload::from(error_response(
+    return PreparedBody::Bytes(Payload::from(empty_response(
       StatusCode::FORBIDDEN,
     )));
   }
@@ -61,37 +63,10 @@ pub(crate) async fn serve_file(
   }
 }
 
-/// Builds a response echoing the request body back to the client.
-pub(crate) fn echo_body(body: Bytes) -> Bytes {
-  let len = body.len();
-  let response = Response::builder()
-    .status(StatusCode::OK)
-    .version(Version::HTTP_11)
-    .header(CONTENT_LENGTH, len.to_string())
-    .body(body)
-    .expect("valid response");
-  Response::from(response).build_response_bytes()
-}
-
-/// Builds a response with a status code and no body.
-pub(crate) fn empty_response(status: StatusCode) -> Bytes {
-  error_response(status)
-}
-
-fn error_response(status: StatusCode) -> Bytes {
-  let response = Response::builder()
-    .status(status)
-    .version(Version::HTTP_11)
-    .header(CONTENT_LENGTH, "0")
-    .body(())
-    .expect("valid response");
-  Response::from(response).build_no_body_response()
-}
-
 fn resolve_error_response(error: ResolveError) -> Bytes {
   match error {
-    ResolveError::Forbidden => error_response(StatusCode::FORBIDDEN),
-    ResolveError::NotFound => error_response(StatusCode::NOT_FOUND),
+    ResolveError::Forbidden => empty_response(StatusCode::FORBIDDEN),
+    ResolveError::NotFound => empty_response(StatusCode::NOT_FOUND),
     ResolveError::Io(error) => io_error_response(error),
   }
 }
@@ -102,81 +77,5 @@ fn io_error_response(error: io::Error) -> Bytes {
     io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
     _ => StatusCode::INTERNAL_SERVER_ERROR,
   };
-  error_response(status)
-}
-
-fn mime_type(mime_types: &Map, path: &Path) -> String {
-  path
-    .extension()
-    .and_then(|extension| extension.to_str())
-    .map(str::to_ascii_lowercase)
-    .and_then(|extension| {
-      mime_types
-        .get(extension.as_str())
-        .and_then(|value| value.as_string_ref())
-        .cloned()
-    })
-    .unwrap_or_else(|| "application/octet-stream".to_string())
-}
-
-fn decode_percent(input: &str) -> Option<String> {
-  let bytes = input.as_bytes();
-  let mut decoded = Vec::with_capacity(bytes.len());
-  let mut index = 0;
-
-  while index < bytes.len() {
-    if bytes[index] == b'%' {
-      let hi = *bytes.get(index + 1)?;
-      let lo = *bytes.get(index + 2)?;
-      decoded.push((hex_value(hi)? << 4) | hex_value(lo)?);
-      index += 3;
-    } else {
-      decoded.push(bytes[index]);
-      index += 1;
-    }
-  }
-
-  String::from_utf8(decoded).ok()
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-  match byte {
-    b'0'..=b'9' => Some(byte - b'0'),
-    b'a'..=b'f' => Some(byte - b'a' + 10),
-    b'A'..=b'F' => Some(byte - b'A' + 10),
-    _ => None,
-  }
-}
-
-#[cfg(test)]
-mod tests {
-
-  use super::*;
-
-  #[test]
-  fn decodes_valid_percent_escapes() {
-    assert_eq!(decode_percent("a%20b%2Fc").as_deref(), Some("a b/c"));
-    assert_eq!(decode_percent("bad%2"), None);
-    assert_eq!(decode_percent("bad%zz"), None);
-  }
-
-  #[test]
-  fn resolves_mime_types_case_insensitively() {
-    let config = crate::config::Config {
-      mime_types: marquage::Map::new(),
-      ..Default::default()
-    };
-
-    assert_eq!(
-      mime_type(&config.mime_types, Path::new("file.unknown")),
-      "application/octet-stream"
-    );
-    assert_eq!(
-      mime_type(
-        &crate::config::Config::default().mime_types,
-        Path::new("A.TXT")
-      ),
-      "text/plain"
-    );
-  }
+  empty_response(status)
 }
