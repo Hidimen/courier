@@ -2,10 +2,12 @@ use bytes::{Bytes, BytesMut};
 use http::{
   Extensions, HeaderMap, HeaderName, HeaderValue, Response as BaseResponse,
   StatusCode, Version,
-  header::CONTENT_LENGTH,
+  header::{CONNECTION, CONTENT_LENGTH},
   response::{Builder, Parts},
 };
 use protocol::{Payload, stream::FileSlice};
+
+use crate::request::Request;
 
 /// A wrapper around [`http::Response`] that exposes its accessors and
 /// encodes responses into wire bytes.
@@ -397,12 +399,31 @@ fn encode_head(parts: Parts) -> BytesMut {
   buf
 }
 
-/// Encodes an empty response with `status` and a zero `Content-Length`.
-pub(crate) fn empty_response(status: StatusCode) -> Bytes {
+/// The HTTP version and connection persistence used when encoding a response.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ResponseContext {
+  /// The HTTP version echoed in the response status line.
+  pub(crate) version: Version,
+  /// Whether the connection should stay open after this response.
+  pub(crate) keep_alive: bool,
+}
+
+impl ResponseContext {
+  /// Returns the value of the response `Connection` header.
+  pub(crate) fn connection_header(self) -> &'static str {
+    if self.keep_alive { "keep-alive" } else { "close" }
+  }
+}
+
+/// Encodes an empty response with `status`, `context`, and zero content length.
+pub(crate) fn empty_response(
+  status: StatusCode, context: ResponseContext,
+) -> Bytes {
   let response = Response::builder()
     .status(status)
-    .version(Version::HTTP_11)
+    .version(context.version)
     .header(CONTENT_LENGTH, "0")
+    .header(CONNECTION, context.connection_header())
     .body(())
     .expect("valid response");
   Response::from(response).build_no_body_response()
@@ -420,6 +441,35 @@ pub enum PreparedBody {
     /// The file range to send after `head`.
     file: FileSlice,
   },
+}
+
+/// Derives the response version and keep-alive semantics from `request`.
+pub(crate) fn connection_context(request: &Request) -> ResponseContext {
+  let version =
+    if request.version() == 0 { Version::HTTP_10 } else { Version::HTTP_11 };
+
+  let mut close = false;
+  let mut keep_alive = false;
+  for (name, value) in request.headers() {
+    if !name.eq_ignore_ascii_case("connection") {
+      continue;
+    }
+
+    let value = std::str::from_utf8(value).unwrap_or_default();
+    for token in value.split(',') {
+      let token = token.trim();
+      if token.eq_ignore_ascii_case("close") {
+        close = true;
+      } else if token.eq_ignore_ascii_case("keep-alive") {
+        keep_alive = true;
+      }
+    }
+  }
+
+  let keep_alive =
+    if request.version() == 0 { keep_alive && !close } else { !close };
+
+  ResponseContext { version, keep_alive }
 }
 
 #[cfg(test)]

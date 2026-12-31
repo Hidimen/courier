@@ -18,7 +18,9 @@ use crate::{
   error::HttpError,
   file::serve_file,
   request::Request,
-  response::{PreparedBody, Response, empty_response},
+  response::{
+    PreparedBody, Response, ResponseContext, connection_context, empty_response,
+  },
   uri::{RequestPath, get_path},
   work_dir::WorkDir,
 };
@@ -83,6 +85,8 @@ pub struct HttpProtocol {
   in_flight: usize,
   /// Whether reading has been paused to enforce [`MAX_IN_FLIGHT`].
   read_paused: bool,
+  /// Whether the connection should close after all pending responses drain.
+  closing: bool,
 }
 
 impl Default for HttpProtocol {
@@ -122,6 +126,7 @@ impl HttpProtocol {
       next_id: 0,
       in_flight: 0,
       read_paused: false,
+      closing: false,
     }
   }
 
@@ -150,14 +155,14 @@ impl HttpProtocol {
     self.pending.push_back(ResponseSlot::Ready(PreparedBody::Bytes(response)));
   }
 
-  /// Queues an empty response with the given status code.
-  fn respond_status(&mut self, status: StatusCode) {
-    self.respond(Payload::from(empty_response(status)));
+  /// Queues an empty response with `status` and `context`.
+  fn respond_status(&mut self, status: StatusCode, context: ResponseContext) {
+    self.respond(Payload::from(empty_response(status, context)));
   }
 
   /// Starts preparing a file response in a detached task.
   fn start_file_response(
-    &mut self, target: String, head_only: bool,
+    &mut self, target: String, head_only: bool, context: ResponseContext,
     ctx: &mut Context<'_, HttpCommand>,
   ) {
     let id = self.next_id;
@@ -169,7 +174,8 @@ impl HttpProtocol {
     let config = Arc::clone(&self.config);
     ctx.spawn_command(async move {
       let response =
-        serve_file(&work_dir, &config.mime_types, &target, head_only).await;
+        serve_file(&work_dir, &config.mime_types, &target, head_only, context)
+          .await;
       HttpCommand::FileResponse { id, response }
     });
   }
@@ -178,18 +184,24 @@ impl HttpProtocol {
   fn handle_request(
     &mut self, request: &Request, ctx: &mut Context<'_, HttpCommand>,
   ) {
+    let context = connection_context(request);
+    if !context.keep_alive {
+      self.closing = true;
+    }
+
     match request.method() {
-      "GET" | "HEAD" => self.handle_file_request(request, ctx),
-      _ => self.respond_status(StatusCode::METHOD_NOT_ALLOWED),
+      "GET" | "HEAD" => self.handle_file_request(request, context, ctx),
+      _ => self.respond_status(StatusCode::METHOD_NOT_ALLOWED, context),
     }
   }
 
   /// Starts serving the file targeted by a `GET` or `HEAD` request.
   fn handle_file_request(
-    &mut self, request: &Request, ctx: &mut Context<'_, HttpCommand>,
+    &mut self, request: &Request, context: ResponseContext,
+    ctx: &mut Context<'_, HttpCommand>,
   ) {
     let Ok(uri) = request.path().parse::<Uri>() else {
-      self.respond_status(StatusCode::BAD_REQUEST);
+      self.respond_status(StatusCode::BAD_REQUEST, context);
       return;
     };
 
@@ -197,13 +209,13 @@ impl HttpProtocol {
       RequestPath::Index => String::new(),
       RequestPath::Concrete(path) => path.to_owned(),
       RequestPath::Asterisk => {
-        self.respond_status(StatusCode::BAD_REQUEST);
+        self.respond_status(StatusCode::BAD_REQUEST, context);
         return;
       },
     };
 
     let head_only = request.method() == "HEAD";
-    self.start_file_response(target, head_only, ctx);
+    self.start_file_response(target, head_only, context, ctx);
   }
 
   /// Stores a completed file response in its reserved slot.
@@ -229,7 +241,7 @@ impl HttpProtocol {
 
   /// Resumes reading once the in-flight limit is no longer reached.
   fn resume_read_if_needed(&mut self, ctx: &mut Context<'_, HttpCommand>) {
-    if self.read_paused && self.in_flight < MAX_IN_FLIGHT {
+    if self.read_paused && !self.closing && self.in_flight < MAX_IN_FLIGHT {
       ctx.resume_read();
       self.read_paused = false;
     }
@@ -284,7 +296,7 @@ impl HttpProtocol {
 
   /// Parses buffered requests until input is incomplete or the limit is hit.
   fn parse_buffered_requests(&mut self, ctx: &mut Context<'_, HttpCommand>) {
-    while self.in_flight < MAX_IN_FLIGHT {
+    while !self.closing && self.in_flight < MAX_IN_FLIGHT {
       match self.parse_request() {
         Ok(Some(request)) => self.handle_request(&request, ctx),
         Ok(None) => break,
@@ -301,6 +313,7 @@ impl HttpProtocol {
   fn respond_error(&mut self, error: HttpError) {
     let response =
       Response::from(error.into_response(())).build_no_body_response();
+    self.closing = true;
     self.respond(Payload::from(response));
   }
 
@@ -316,6 +329,14 @@ impl HttpProtocol {
   fn drain_and_flush(&mut self, ctx: &mut Context<'_, HttpCommand>) {
     if self.drain_output(ctx) && self.pending.is_empty() {
       ctx.flush();
+    }
+    self.close_if_finished(ctx);
+  }
+
+  /// Requests a graceful close once every queued response has been drained.
+  fn close_if_finished(&mut self, ctx: &mut Context<'_, HttpCommand>) {
+    if self.closing && self.pending.is_empty() {
+      ctx.close(CloseMode::Graceful);
     }
   }
 }
@@ -343,7 +364,6 @@ impl StreamProtocol for HttpProtocol {
         // side must still be answered. Only an incomplete trailing request
         // stays in the buffer.
         self.process_buffer(ctx);
-        ctx.close(CloseMode::Graceful);
         Ok(())
       },
       Input::Data(payload) => {
@@ -362,6 +382,7 @@ impl StreamProtocol for HttpProtocol {
       if wrote {
         ctx.flush();
       }
+      self.close_if_finished(ctx);
       return Poll::Ready(Ok(()));
     };
 
@@ -518,6 +539,7 @@ mod tests {
     commands: CommandCell<HttpCommand>,
     tasks: Vec<JoinHandle<()>>,
     read_paused: bool,
+    close_mode: Option<CloseMode>,
   }
 
   impl Harness {
@@ -527,6 +549,7 @@ mod tests {
         commands: CommandCell::new(),
         tasks: Vec::new(),
         read_paused: false,
+        close_mode: None,
       }
     }
 
@@ -581,6 +604,7 @@ mod tests {
             self.tasks.push(tokio::spawn(task.into_future()));
           },
           Effect::SetReadPaused(paused) => self.read_paused = paused,
+          Effect::Close(mode) => self.close_mode = Some(mode),
           _ => {},
         }
       }
@@ -1034,5 +1058,105 @@ mod tests {
     );
     let text = String::from_utf8(output).unwrap();
     assert!(text.starts_with("HTTP/1.1 405 "), "unexpected: {text}");
+  }
+
+  #[test]
+  fn keeps_connection_alive_by_default_for_http_11() {
+    let mut harness = Harness::new(HttpProtocol::new());
+    let output = harness
+      .feed(Input::Data(Payload::from_static(b"PUT / HTTP/1.1\r\n\r\n")), 1024);
+    let text = String::from_utf8(output).unwrap().to_ascii_lowercase();
+    assert!(text.starts_with("http/1.1 405 "), "unexpected: {text}");
+    assert!(text.contains("\r\nconnection: keep-alive\r\n"));
+    assert_eq!(harness.close_mode, None);
+  }
+
+  #[test]
+  fn closes_connection_when_requested_and_ignores_following_requests() {
+    let mut harness = Harness::new(HttpProtocol::new());
+    let output = harness.feed(
+      Input::Data(Payload::from_static(
+        b"PUT /a HTTP/1.1\r\nConnection: close\r\n\r\nPUT /b HTTP/1.1\r\n\r\n",
+      )),
+      4096,
+    );
+    let text = String::from_utf8(output).unwrap().to_ascii_lowercase();
+    assert_eq!(text.matches("http/1.1 405 ").count(), 1);
+    assert!(text.contains("\r\nconnection: close\r\n"));
+    assert_eq!(harness.close_mode, Some(CloseMode::Graceful));
+  }
+
+  #[test]
+  fn closes_http_10_connection_by_default() {
+    let mut harness = Harness::new(HttpProtocol::new());
+    let output = harness
+      .feed(Input::Data(Payload::from_static(b"PUT / HTTP/1.0\r\n\r\n")), 1024);
+    let text = String::from_utf8(output).unwrap().to_ascii_lowercase();
+    assert!(text.starts_with("http/1.0 405 "), "unexpected: {text}");
+    assert!(text.contains("\r\nconnection: close\r\n"));
+    assert_eq!(harness.close_mode, Some(CloseMode::Graceful));
+  }
+
+  #[test]
+  fn keeps_http_10_connection_alive_when_requested() {
+    let mut harness = Harness::new(HttpProtocol::new());
+    let output = harness.feed(
+      Input::Data(Payload::from_static(
+        b"PUT / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
+      )),
+      1024,
+    );
+    let text = String::from_utf8(output).unwrap().to_ascii_lowercase();
+    assert!(text.starts_with("http/1.0 405 "), "unexpected: {text}");
+    assert!(text.contains("\r\nconnection: keep-alive\r\n"));
+    assert_eq!(harness.close_mode, None);
+  }
+
+  #[test]
+  fn closes_connection_after_parse_error() {
+    let mut harness = Harness::new(HttpProtocol::with_config(Config {
+      max_header_count: 2,
+      ..Default::default()
+    }));
+    let output = harness.feed(
+      Input::Data(Payload::from_static(
+        b"GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n",
+      )),
+      1024,
+    );
+    let text = String::from_utf8(output).unwrap().to_ascii_lowercase();
+    assert!(text.starts_with("http/1.1 431 "), "unexpected: {text}");
+    assert!(text.contains("\r\nconnection: close\r\n"));
+    assert_eq!(harness.close_mode, Some(CloseMode::Graceful));
+  }
+
+  #[tokio::test]
+  async fn closes_after_in_flight_response_drains() {
+    let root = temp_dir("connection-close");
+    std::fs::write(root.join("file.txt"), b"ok").unwrap();
+    let mut harness = Harness::new(proto_for(&root));
+
+    let output = harness.feed(
+      Input::Data(Payload::from_static(
+        b"GET /file.txt HTTP/1.1\r\nConnection: close\r\n\r\n",
+      )),
+      4096,
+    );
+    assert!(output.is_empty());
+    assert_eq!(harness.close_mode, None);
+
+    let command = harness.next_command().await;
+    let parts = harness.feed_parts(Input::Command(command), 4096);
+    let head = match &parts[0] {
+      OutputPart::Payload(payload) => {
+        String::from_utf8(payload.to_vec()).unwrap().to_ascii_lowercase()
+      },
+      OutputPart::File(_) => panic!("expected the response head first"),
+    };
+    assert!(head.contains("\r\nconnection: close\r\n"));
+    assert_eq!(harness.close_mode, Some(CloseMode::Graceful));
+
+    harness.finish_tasks().await;
+    std::fs::remove_dir_all(root).unwrap();
   }
 }
