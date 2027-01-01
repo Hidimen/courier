@@ -390,8 +390,9 @@ fn dep_path(root: &Path, module: &BuiltinModule) -> String {
 
 /// Renders the `waybill/src/builtin/modules.rs` table for the selection.
 ///
-/// The output calls every selected module's entry function with the module's
-/// own configuration object taken from the root configuration, e.g.
+/// The output calls every selected module's entry function with the root
+/// configuration, letting each module look up its own settings under the name
+/// it registers, e.g.
 ///
 /// ```text
 /// use depot::{Config, Depot};
@@ -400,7 +401,7 @@ fn dep_path(root: &Path, module: &BuiltinModule) -> String {
 /// pub(crate) fn register_all(
 ///   registry: &mut Registry<Depot>, config: &mut Config,
 /// ) {
-///   echo::builtin_module_entry(registry, config.builtin("echo"));
+///   echo::builtin_module_entry(registry, config);
 /// }
 /// ```
 fn render_modules(modules: &[BuiltinModule]) -> String {
@@ -435,9 +436,8 @@ fn render_modules(modules: &[BuiltinModule]) -> String {
   );
   for module in modules {
     source.push_str(&format!(
-      "  {}::builtin_module_entry(registry, config.builtin({:?}));\n",
-      crate_name(module),
-      module.name
+      "  {}::builtin_module_entry(registry, config);\n",
+      crate_name(module)
     ));
   }
   source.push_str("}\n");
@@ -536,12 +536,10 @@ members = [
       "pub(crate) fn register_all(\n  registry: &mut Registry<Depot>, \
        config: &mut Config,\n) {"
     ));
-    assert!(source.contains(
-      "echo::builtin_module_entry(registry, config.builtin(\"echo\"));"
-    ));
-    assert!(source.contains(
-      "echo_udp::builtin_module_entry(registry, config.builtin(\"echo_udp\"));"
-    ));
+    assert!(source.contains("echo::builtin_module_entry(registry, config);"));
+    assert!(
+      source.contains("echo_udp::builtin_module_entry(registry, config);")
+    );
   }
 
   #[test]

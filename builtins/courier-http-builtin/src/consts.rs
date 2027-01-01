@@ -1,0 +1,1 @@
+pub const IDLE_CONNECTION_GUARD_ID: u32 = 0;

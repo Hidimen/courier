@@ -6,6 +6,7 @@ use std::{
     mpsc,
   },
   thread,
+  time::{Duration, Instant},
 };
 
 use tokio::{
@@ -32,7 +33,7 @@ fn free_port() -> SocketAddr {
 }
 
 fn start_server(
-  root: PathBuf,
+  root: PathBuf, keep_alive_timeout: u64,
 ) -> (SocketAddr, thread::JoinHandle<()>, tokio::sync::oneshot::Sender<()>) {
   let addr = free_port();
   let (ready_tx, ready_rx) = mpsc::channel();
@@ -50,6 +51,7 @@ fn start_server(
       let mut depot = depot::Depot::new(server_root.clone(), &config).unwrap();
       let http_config = courier_http_builtin::config::Config {
         work_dir: server_root,
+        keep_alive_timeout,
         ..Default::default()
       };
       depot
@@ -66,17 +68,14 @@ fn start_server(
 }
 
 async fn read_response(stream: &mut TcpStream) -> (String, Vec<u8>) {
-  let mut buf = Vec::new();
-  let mut tmp = [0_u8; 1024];
-  let header_end = loop {
-    let n = stream.read(&mut tmp).await.unwrap();
-    assert!(n > 0, "eof before header: {:?}", String::from_utf8_lossy(&buf));
-    buf.extend_from_slice(&tmp[..n]);
-    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-      break pos + 4;
-    }
-  };
-  let header = String::from_utf8(buf[..header_end].to_vec()).unwrap();
+  let mut header = Vec::new();
+  let mut byte = [0_u8; 1];
+  while !header.ends_with(b"\r\n\r\n") {
+    let n = stream.read(&mut byte).await.unwrap();
+    assert!(n > 0, "eof before header: {:?}", String::from_utf8_lossy(&header));
+    header.push(byte[0]);
+  }
+  let header = String::from_utf8(header).unwrap();
   let content_length = header
     .split("\r\n")
     .find_map(|line| {
@@ -86,13 +85,10 @@ async fn read_response(stream: &mut TcpStream) -> (String, Vec<u8>) {
         .then(|| value.trim().parse::<usize>().unwrap())
     })
     .unwrap_or(0);
-  let mut body = buf[header_end..].to_vec();
-  while body.len() < content_length {
-    let n = stream.read(&mut tmp).await.unwrap();
-    assert!(n > 0, "eof before body");
-    body.extend_from_slice(&tmp[..n]);
+  let mut body = vec![0_u8; content_length];
+  if !body.is_empty() {
+    stream.read_exact(&mut body).await.unwrap();
   }
-  body.truncate(content_length);
   (header, body)
 }
 
@@ -100,7 +96,7 @@ async fn read_response(stream: &mut TcpStream) -> (String, Vec<u8>) {
 fn connection_semantics_over_tcp() {
   let root = temp_dir();
   std::fs::write(root.join("hello.txt"), b"hello").unwrap();
-  let (addr, handle, stop) = start_server(root.clone());
+  let (addr, handle, stop) = start_server(root.clone(), 5000);
 
   let runtime =
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -214,6 +210,40 @@ fn connection_semantics_over_tcp() {
     let (head, body) = read_response(&mut stream).await;
     assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
     assert_eq!(body, b"hello");
+  });
+
+  let _ = stop.send(());
+  handle.join().unwrap();
+  let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn idle_keep_alive_timeout_closes_connection() {
+  let root = temp_dir();
+  std::fs::write(root.join("hello.txt"), b"hello").unwrap();
+  let (addr, handle, stop) = start_server(root.clone(), 100);
+
+  let runtime =
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+  runtime.block_on(async move {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+      .write_all(b"GET /hello.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
+      .await
+      .unwrap();
+    let (head, body) = read_response(&mut stream).await;
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert!(head.to_ascii_lowercase().contains("connection: keep-alive"));
+    assert_eq!(body, b"hello");
+
+    let mut tmp = [0_u8; 16];
+    let started = Instant::now();
+    let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut tmp))
+      .await
+      .expect("connection did not time out")
+      .unwrap();
+    assert_eq!(n, 0, "expected eof after idle timeout");
+    assert!(started.elapsed() >= Duration::from_millis(50));
   });
 
   let _ = stop.send(());

@@ -1,4 +1,5 @@
 pub mod config;
+pub mod consts;
 pub mod error;
 mod file;
 mod mime;
@@ -52,7 +53,13 @@ impl StreamProvider for HttpProvider {
 /// The HTTP builtin module.
 pub struct Http;
 
+/// The name under which the HTTP builtin is registered.
+const MODULE_NAME: &str = "http";
+
 /// Registers the HTTP builtin module.
+///
+/// The module reads its own configuration from the root configuration using
+/// the name it is registered under.
 ///
 /// # Examples
 ///
@@ -61,15 +68,16 @@ pub struct Http;
 /// use extension::builtin::Registry;
 ///
 /// let mut registry = Registry::<Depot>::new();
-/// let config = courier_http_builtin::config::Config::default();
-/// courier_http_builtin::builtin_module_entry(&mut registry, config);
+/// let mut config = depot::Config::default();
+/// courier_http_builtin::builtin_module_entry(&mut registry, &mut config);
 /// ```
 pub fn builtin_module_entry(
-  registry: &mut Registry<Depot>, config: config::Config,
+  registry: &mut Registry<Depot>, config: &mut depot::Config,
 ) {
+  let config: config::Config = config.builtin(MODULE_NAME);
   registry.register(
     Module::new(
-      "http",
+      MODULE_NAME,
       env!("CARGO_PKG_VERSION"),
       env!("CARGO_PKG_DESCRIPTION"),
     )

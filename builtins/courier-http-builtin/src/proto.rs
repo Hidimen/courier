@@ -3,6 +3,7 @@ use std::{
   ops::Range,
   sync::Arc,
   task::{Poll, Waker},
+  time::Duration,
 };
 
 use bytes::BytesMut;
@@ -10,11 +11,15 @@ use http::{StatusCode, Uri};
 use httparse::{EMPTY_HEADER, Status};
 use protocol::{
   Payload, Protocol,
-  stream::{Context, Input, StreamProtocol, close::CloseMode},
+  stream::{
+    Context, Input, StreamProtocol,
+    close::{CloseMode, CloseReason},
+  },
 };
 
 use crate::{
   config::Config,
+  consts,
   error::HttpError,
   file::serve_file,
   request::Request,
@@ -87,6 +92,10 @@ pub struct HttpProtocol {
   read_paused: bool,
   /// Whether the connection should close after all pending responses drain.
   closing: bool,
+  /// Whether the idle keep-alive timer is currently armed.
+  idle_armed: bool,
+  /// Whether a close event has been observed; no new idle timer is armed.
+  read_closed: bool,
 }
 
 impl Default for HttpProtocol {
@@ -127,6 +136,8 @@ impl HttpProtocol {
       in_flight: 0,
       read_paused: false,
       closing: false,
+      idle_armed: false,
+      read_closed: false,
     }
   }
 
@@ -298,9 +309,13 @@ impl HttpProtocol {
   fn parse_buffered_requests(&mut self, ctx: &mut Context<'_, HttpCommand>) {
     while !self.closing && self.in_flight < MAX_IN_FLIGHT {
       match self.parse_request() {
-        Ok(Some(request)) => self.handle_request(&request, ctx),
+        Ok(Some(request)) => {
+          self.cancel_idle_timer(ctx);
+          self.handle_request(&request, ctx);
+        },
         Ok(None) => break,
         Err(error) => {
+          self.cancel_idle_timer(ctx);
           self.respond_error(error);
           self.buf.clear();
           break;
@@ -333,11 +348,44 @@ impl HttpProtocol {
     self.close_if_finished(ctx);
   }
 
-  /// Requests a graceful close once every queued response has been drained.
+  /// Requests a graceful close once every queued response has been drained,
+  /// otherwise arms the idle keep-alive timer when the connection is idle.
   fn close_if_finished(&mut self, ctx: &mut Context<'_, HttpCommand>) {
-    if self.closing && self.pending.is_empty() {
-      ctx.close(CloseMode::Graceful);
+    if self.closing {
+      if self.pending.is_empty() {
+        ctx.close(CloseMode::Graceful);
+      }
+      return;
     }
+
+    self.arm_idle_timer_if_idle(ctx);
+  }
+
+  /// Cancels the idle keep-alive timer when it is armed.
+  fn cancel_idle_timer(&mut self, ctx: &mut Context<'_, HttpCommand>) {
+    if self.idle_armed {
+      ctx.cancel_timer(consts::IDLE_CONNECTION_GUARD_ID.into());
+      self.idle_armed = false;
+    }
+  }
+
+  /// Arms the idle keep-alive timer when the connection has no work left.
+  fn arm_idle_timer_if_idle(&mut self, ctx: &mut Context<'_, HttpCommand>) {
+    if self.idle_armed
+      || self.closing
+      || self.read_closed
+      || !self.pending.is_empty()
+      || self.in_flight > 0
+      || self.config.keep_alive_timeout == 0
+    {
+      return;
+    }
+
+    ctx.arm_timer(
+      consts::IDLE_CONNECTION_GUARD_ID.into(),
+      ctx.now() + Duration::from_millis(self.config.keep_alive_timeout),
+    );
+    self.idle_armed = true;
   }
 }
 
@@ -353,16 +401,37 @@ impl StreamProtocol for HttpProtocol {
     input: Input<Self::Command>,
   ) -> Result<(), Self::Error> {
     match input {
-      Input::Opened => Ok(()),
-      Input::Timer(_) => Ok(()),
+      Input::Opened => {
+        self.arm_idle_timer_if_idle(ctx);
+        Ok(())
+      },
+      Input::Timer(id) => {
+        if id.0 == consts::IDLE_CONNECTION_GUARD_ID {
+          self.idle_armed = false;
+          if !self.closing && !self.read_closed && self.pending.is_empty() {
+            self.closing = true;
+            ctx.close(CloseMode::Graceful);
+          }
+        }
+        Ok(())
+      },
       Input::Command(command) => {
         self.handle_command(ctx, command);
+        Ok(())
+      },
+      Input::Closed(CloseReason::LocalClose) => {
+        // The driver is already closing; do not parse new requests or
+        // request another close while it finishes.
+        self.read_closed = true;
+        self.idle_armed = false;
         Ok(())
       },
       Input::Closed(_) => {
         // Requests that were already buffered when the peer closed its write
         // side must still be answered. Only an incomplete trailing request
         // stays in the buffer.
+        self.read_closed = true;
+        self.idle_armed = false;
         self.process_buffer(ctx);
         Ok(())
       },
@@ -1154,6 +1223,63 @@ mod tests {
       OutputPart::File(_) => panic!("expected the response head first"),
     };
     assert!(head.contains("\r\nconnection: close\r\n"));
+    assert_eq!(harness.close_mode, Some(CloseMode::Graceful));
+
+    harness.finish_tasks().await;
+    std::fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn idle_timeout_closes_an_idle_connection_gracefully() {
+    let mut harness = Harness::new(HttpProtocol::new());
+    let output = harness.feed(Input::Opened, 1024);
+    assert!(output.is_empty());
+
+    let output =
+      harness.feed(Input::Timer(consts::IDLE_CONNECTION_GUARD_ID.into()), 1024);
+    assert!(output.is_empty());
+    assert_eq!(harness.close_mode, Some(CloseMode::Graceful));
+
+    let output = harness.feed(Input::Closed(CloseReason::LocalClose), 1024);
+    assert!(output.is_empty());
+  }
+
+  #[test]
+  fn local_close_event_does_not_trigger_close_or_output() {
+    let mut harness = Harness::new(HttpProtocol::new());
+    let output = harness.feed(Input::Closed(CloseReason::LocalClose), 1024);
+    assert!(output.is_empty());
+    assert_eq!(harness.close_mode, None);
+  }
+
+  #[tokio::test]
+  async fn idle_timeout_waits_for_in_flight_response() {
+    let root = temp_dir("idle-timeout-inflight");
+    std::fs::write(root.join("file.txt"), b"ok").unwrap();
+    let mut harness = Harness::new(proto_for(&root));
+    let output = harness.feed(Input::Opened, 4096);
+    assert!(output.is_empty());
+
+    let output = harness.feed(
+      Input::Data(Payload::from_static(
+        b"GET /file.txt HTTP/1.1\r\nHost: localhost\r\n\r\n",
+      )),
+      4096,
+    );
+    assert!(output.is_empty());
+
+    let output =
+      harness.feed(Input::Timer(consts::IDLE_CONNECTION_GUARD_ID.into()), 4096);
+    assert!(output.is_empty());
+    assert_eq!(harness.close_mode, None);
+
+    let command = harness.next_command().await;
+    let _ = harness.feed_parts(Input::Command(command), 4096);
+    assert_eq!(harness.close_mode, None);
+
+    let output =
+      harness.feed(Input::Timer(consts::IDLE_CONNECTION_GUARD_ID.into()), 4096);
+    assert!(output.is_empty());
     assert_eq!(harness.close_mode, Some(CloseMode::Graceful));
 
     harness.finish_tasks().await;

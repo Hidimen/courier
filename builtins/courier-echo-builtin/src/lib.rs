@@ -124,7 +124,9 @@ impl DatagramProvider for EchoProvider {
 pub struct Echo;
 
 /// Registers the echo builtin module.
-pub fn builtin_module_entry(registry: &mut Registry<Depot>, _: ()) {
+pub fn builtin_module_entry(
+  registry: &mut Registry<Depot>, _config: &mut depot::Config,
+) {
   registry.register(
     Module::new(
       env!("CARGO_PKG_NAME"),
