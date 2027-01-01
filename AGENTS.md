@@ -4,7 +4,7 @@
 
 **Courier** is a Rust async network server framework (v0.1.0, Apache-2.0). It provides composable transport, protocol, logging, and extension system on top of Tokio.
 
-# Project Structure
+## Project Structure
 - builtins: Store all builtin modules
 - courier_core: Core crates for project
    - abi: ABI framework for extension system
@@ -119,3 +119,6 @@ impl Type for A {
 - Rust edition 2024, minimum rustc 1.100.
 - Workspace resolver v3.
 - Tabs: 2 spaces, no hard tabs, max 80 columns.
+
+## AI Assisting
+- All documentations during develop period or conversation with AI assistants, like plans or programs, should be put into the `dev_docs` folder.
