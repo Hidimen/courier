@@ -129,7 +129,7 @@ pub fn builtin_module_entry(
 ) {
   registry.register(
     Module::new(
-      env!("CARGO_PKG_NAME"),
+      "echo",
       env!("CARGO_PKG_VERSION"),
       env!("CARGO_PKG_DESCRIPTION"),
     )
