@@ -14,7 +14,7 @@ use bytes::BytesMut;
 use logger::error;
 use network::stream::{ReadHalf, Stream, WriteHalf};
 use protocol::{
-  CommandCell, Payload, Spawner, Task, TimerId,
+  CommandCell, Pace, Payload, Spawner, Task, TimerId,
   effect::{Effect, Effects},
   stream::{
     Context, Input, StreamProtocol,
@@ -78,10 +78,10 @@ enum Wake<C, E> {
   Timer(TimerId),
   Writable,
   Command(Option<C>),
-  /// The protocol is still working; any output it produced has been collected.
-  ProtocolPending,
+  /// The protocol asked to run again soon, or produced output while waiting.
+  ProtocolContinue,
   /// The protocol has no outstanding work until new input arrives.
-  ProtocolReady,
+  ProtocolIdle,
   ProtocolError(E),
   /// The fallback file-copy task completed.
   CopyReady(CopyResult),
@@ -153,11 +153,10 @@ impl<P: StreamProtocol> Proto<P> {
     self.state.step(&mut context, input)
   }
 
-  /// Polls the protocol's own work. `Pending` means a waker has been
-  /// registered, `Ready` means the protocol has nothing outstanding.
+  /// Polls the protocol's own work and returns its scheduling intent.
   fn poll(
     &mut self, commands: &CommandCell<P::Command>, waker: &Waker,
-  ) -> Poll<Result<(), P::Error>> {
+  ) -> Result<Pace, P::Error> {
     let mut context = Context::new(
       Instant::now(),
       self.peer,
@@ -653,7 +652,7 @@ struct StreamDriver<P: StreamProtocol, S: Stream> {
   closed_delivered: bool,
   /// The protocol reported having no outstanding work, so polling it again
   /// would only burn CPU until it receives new input.
-  protocol_ready: bool,
+  protocol_idle: bool,
   /// `Input::Opened` is delivered exactly once, before the first wait.
   opened: bool,
 }
@@ -682,7 +681,7 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
       read_done: false,
       write_closed: false,
       closed_delivered: false,
-      protocol_ready: false,
+      protocol_idle: false,
       opened: false,
     }
   }
@@ -719,9 +718,14 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
         self.write_blocked = false;
         Flow::Continue
       },
-      Wake::ProtocolPending => Flow::Continue,
-      Wake::ProtocolReady => {
-        self.protocol_ready = true;
+      Wake::ProtocolContinue => {
+        // Yield so a continuous stream of `Continue` cannot starve other
+        // tasks or ready I/O branches on this runtime worker.
+        tokio::task::yield_now().await;
+        Flow::Continue
+      },
+      Wake::ProtocolIdle => {
+        self.protocol_idle = true;
         Flow::Continue
       },
       Wake::ProtocolError(e) => {
@@ -833,13 +837,13 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
         read_done,
         write_closed,
         closed_delivered,
-        protocol_ready,
+        protocol_idle,
         ..
       } = self;
       let Io { read, write } = &mut *io;
 
       let can_read = !*input_paused && !*output_blocked && !*read_done;
-      let can_poll = !*output_blocked && !*protocol_ready;
+      let can_poll = !*output_blocked && !*protocol_idle;
       let can_write = !*write_closed && pending.has_sendable_output();
       let can_command = commands.is_active();
 
@@ -894,16 +898,19 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
           let commands_activated =
             !was_active && commands.is_active();
           match poll {
-            Poll::Pending
+            Ok(Pace::Idle) => Poll::Ready(Wake::ProtocolIdle),
+            Ok(Pace::Continue) => {
+              Poll::Ready(Wake::ProtocolContinue)
+            },
+            Ok(Pace::Waiting)
               if produced > 0
                 || !proto.effects.is_empty()
                 || commands_activated =>
             {
-              Poll::Ready(Wake::ProtocolPending)
+              Poll::Ready(Wake::ProtocolContinue)
             },
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(())) => Poll::Ready(Wake::ProtocolReady),
-            Poll::Ready(Err(e)) => Poll::Ready(Wake::ProtocolError(e)),
+            Ok(Pace::Waiting) => Poll::Pending,
+            Err(e) => Poll::Ready(Wake::ProtocolError(e)),
           }
         }) => wake,
         _ = write.writable(), if can_write => Wake::Writable,
@@ -948,7 +955,7 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
     if self.read_done
       && !self.write_closed
       && self.closed_delivered
-      && self.protocol_ready
+      && self.protocol_idle
     {
       self.finish().await;
       return Flow::Stop;
@@ -960,7 +967,7 @@ impl<P: StreamProtocol, S: Stream> StreamDriver<P, S> {
   /// Steps the protocol and collects whatever it produced.
   fn feed(&mut self, input: Input<P::Command>) -> Flow {
     // Any new input may give the protocol work to do, so re-arm its branch.
-    self.protocol_ready = false;
+    self.protocol_idle = false;
 
     match self.proto.step(&self.commands, input) {
       Ok(()) => {
@@ -1200,7 +1207,7 @@ mod tests {
   use bytes::BytesMut;
   use network::stream::{ReadHalf, Stream, WriteHalf};
   use protocol::{
-    Payload, Protocol,
+    Pace, Payload, Protocol,
     stream::{
       Context as ProtoContext, FileSlice, Input, StreamProtocol,
       close::CloseMode, output::OutputPart,
@@ -1263,21 +1270,20 @@ mod tests {
 
     fn poll(
       &mut self, ctx: &mut ProtoContext<'_, Self::Command>,
-      waker: &std::task::Waker,
-    ) -> std::task::Poll<Result<(), Self::Error>> {
+      _waker: &std::task::Waker,
+    ) -> Result<Pace, Self::Error> {
       if let Some(remaining) = self.remaining.as_mut() {
         ctx.write_bytes(remaining);
 
         if !remaining.is_empty() {
-          waker.wake_by_ref();
-          return std::task::Poll::Pending;
+          return Ok(Pace::Continue);
         }
 
         self.remaining = None;
         ctx.close(CloseMode::Graceful);
       }
 
-      std::task::Poll::Ready(Ok(()))
+      Ok(Pace::Idle)
     }
   }
 
@@ -1459,12 +1465,8 @@ mod tests {
       fn poll(
         &mut self, _ctx: &mut ProtoContext<'_, Self::Command>,
         _waker: &std::task::Waker,
-      ) -> std::task::Poll<Result<(), Self::Error>> {
-        if self.waiting {
-          std::task::Poll::Pending
-        } else {
-          std::task::Poll::Ready(Ok(()))
-        }
+      ) -> Result<Pace, Self::Error> {
+        if self.waiting { Ok(Pace::Waiting) } else { Ok(Pace::Idle) }
       }
     }
 
@@ -1495,6 +1497,126 @@ mod tests {
 
     assert_eq!(received, b"done");
     let _ = task.await;
+  }
+
+  #[tokio::test]
+  async fn waiting_with_produced_output_is_settled_before_sleep() {
+    #[derive(Default)]
+    struct EmitOnceProto {
+      emitted: bool,
+    }
+
+    impl Protocol for EmitOnceProto {
+      type Command = ();
+      type Error = io::Error;
+      const NAME: &'static str = "test:emit-once-waiting";
+    }
+
+    impl StreamProtocol for EmitOnceProto {
+      fn step(
+        &mut self, _ctx: &mut ProtoContext<'_, Self::Command>,
+        _input: Input<Self::Command>,
+      ) -> Result<(), Self::Error> {
+        Ok(())
+      }
+
+      fn poll(
+        &mut self, ctx: &mut ProtoContext<'_, Self::Command>,
+        _waker: &std::task::Waker,
+      ) -> Result<Pace, Self::Error> {
+        if !self.emitted {
+          self.emitted = true;
+          let _ = ctx.write_bytes_all(Payload::from_static(b"chunk"));
+        }
+        Ok(Pace::Waiting)
+      }
+    }
+
+    let (mut client, server) = connected_pair().await;
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let tracker = Arc::new(ActivityTracker::new());
+    let task = tokio::spawn(async move {
+      drive_stream(
+        EmitOnceProto::default(),
+        token,
+        tracker,
+        network::transport::tcp::TcpStream::new(server),
+      )
+      .await;
+    });
+
+    let mut buf = [0_u8; 5];
+    tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut buf))
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(&buf, b"chunk");
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+  }
+
+  #[tokio::test]
+  async fn continuous_continue_does_not_starve_reads_or_shutdown() {
+    struct BusyProto {
+      reads: Arc<AtomicUsize>,
+    }
+
+    impl Protocol for BusyProto {
+      type Command = ();
+      type Error = io::Error;
+      const NAME: &'static str = "test:continuous-continue";
+    }
+
+    impl StreamProtocol for BusyProto {
+      fn step(
+        &mut self, _ctx: &mut ProtoContext<'_, Self::Command>,
+        input: Input<Self::Command>,
+      ) -> Result<(), Self::Error> {
+        if matches!(input, Input::Data(_)) {
+          self.reads.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+      }
+
+      fn poll(
+        &mut self, _ctx: &mut ProtoContext<'_, Self::Command>,
+        _waker: &std::task::Waker,
+      ) -> Result<Pace, Self::Error> {
+        Ok(Pace::Continue)
+      }
+    }
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (mut client, server) = connected_pair().await;
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let tracker = Arc::new(ActivityTracker::new());
+    let task = tokio::spawn({
+      let reads = Arc::clone(&reads);
+      async move {
+        drive_stream(
+          BusyProto { reads },
+          token,
+          tracker,
+          network::transport::tcp::TcpStream::new(server),
+        )
+        .await;
+      }
+    });
+
+    client.write_all(b"x").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+      while reads.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+    })
+    .await
+    .expect("read branch was starved by Continue");
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
   }
 
   #[tokio::test]

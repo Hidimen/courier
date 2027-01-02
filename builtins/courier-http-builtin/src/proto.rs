@@ -1,16 +1,12 @@
 use std::{
-  collections::VecDeque,
-  ops::Range,
-  sync::Arc,
-  task::{Poll, Waker},
-  time::Duration,
+  collections::VecDeque, ops::Range, sync::Arc, task::Waker, time::Duration,
 };
 
 use bytes::BytesMut;
 use http::{StatusCode, Uri};
 use httparse::{EMPTY_HEADER, Status};
 use protocol::{
-  Payload, Protocol,
+  Pace, Payload, Protocol,
   stream::{
     Context, Input, StreamProtocol,
     close::{CloseMode, CloseReason},
@@ -78,24 +74,185 @@ enum ResponseSlot {
   Pending(u64),
 }
 
-/// The HTTP/1.1 stream protocol.
-pub struct HttpProtocol {
+/// Immutable resources shared by every request handled by one protocol.
+struct Shared {
   config: Arc<Config>,
   work_dir: WorkDir,
-  buf: BytesMut,
-  pending: VecDeque<ResponseSlot>,
-  /// Identifier assigned to the next asynchronous file request.
+}
+
+/// Response slots kept in request order.
+///
+/// Commands may complete out of order, while responses must be written in the
+/// order requests arrived. The queue owns the identifier space and the
+/// in-flight count so that the ordering invariant stays in one place.
+#[derive(Debug)]
+struct ResponseQueue {
+  slots: VecDeque<ResponseSlot>,
   next_id: u64,
-  /// Number of [`ResponseSlot::Pending`] entries in `pending`.
   in_flight: usize,
-  /// Whether reading has been paused to enforce [`MAX_IN_FLIGHT`].
-  read_paused: bool,
-  /// Whether the connection should close after all pending responses drain.
-  closing: bool,
-  /// Whether the idle keep-alive timer is currently armed.
-  idle_armed: bool,
-  /// Whether a close event has been observed; no new idle timer is armed.
-  read_closed: bool,
+}
+
+impl ResponseQueue {
+  fn new() -> Self {
+    Self { slots: VecDeque::new(), next_id: 0, in_flight: 0 }
+  }
+
+  fn is_empty(&self) -> bool {
+    self.slots.is_empty()
+  }
+
+  fn in_flight(&self) -> usize {
+    self.in_flight
+  }
+
+  fn front(&self) -> Option<&ResponseSlot> {
+    self.slots.front()
+  }
+
+  fn push_ready(&mut self, body: PreparedBody) {
+    self.slots.push_back(ResponseSlot::Ready(body));
+  }
+
+  fn reserve(&mut self) -> u64 {
+    let id = self.next_id;
+    self.next_id = self.next_id.wrapping_add(1);
+    self.in_flight += 1;
+    self.slots.push_back(ResponseSlot::Pending(id));
+    id
+  }
+
+  fn complete(&mut self, id: u64, response: PreparedBody) {
+    let slot = self.slots.iter_mut().find(
+      |slot| matches!(slot, ResponseSlot::Pending(waiting) if *waiting == id),
+    );
+    if let Some(slot) = slot {
+      *slot = ResponseSlot::Ready(response);
+      self.in_flight -= 1;
+    }
+  }
+
+  fn drain(&mut self, ctx: &mut Context<'_, HttpCommand>) -> bool {
+    let mut wrote = false;
+
+    while let Some(ResponseSlot::Ready(body)) = self.slots.front_mut() {
+      match body {
+        PreparedBody::Bytes(payload) => {
+          if ctx.write_bytes(payload) == 0 {
+            break;
+          }
+
+          wrote = true;
+          if payload.is_empty() {
+            self.slots.pop_front();
+          }
+        },
+        PreparedBody::File { head, file } => {
+          if !head.is_empty() {
+            if ctx.write_bytes(head) == 0 {
+              break;
+            }
+
+            wrote = true;
+            if !head.is_empty() {
+              break;
+            }
+          }
+
+          let file = file.clone();
+          ctx.write_file(file);
+          wrote = true;
+          self.slots.pop_front();
+          break;
+        },
+      }
+    }
+
+    wrote
+  }
+}
+
+/// The connection lifecycle phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+  /// The connection accepts and answers requests.
+  Active,
+  /// The peer finished its write side; buffered requests are still answered,
+  /// but no new idle timer is armed.
+  PeerClosed,
+  /// The connection closes gracefully after all queued responses drain.
+  Closing,
+  /// A graceful close has been requested or the driver is closing the
+  /// connection; the protocol stays passive.
+  Closed,
+}
+
+impl Phase {
+  fn can_parse(self) -> bool {
+    matches!(self, Self::Active | Self::PeerClosed)
+  }
+
+  fn can_arm_idle_timer(self) -> bool {
+    matches!(self, Self::Active)
+  }
+
+  fn closes_after_drain(self) -> bool {
+    matches!(self, Self::Closing)
+  }
+
+  fn stops_reading(self) -> bool {
+    matches!(self, Self::Closing | Self::Closed)
+  }
+
+  fn begin_close(self) -> Self {
+    match self {
+      Self::Closed => Self::Closed,
+      _ => Self::Closing,
+    }
+  }
+
+  fn mark_peer_closed(self) -> Self {
+    match self {
+      Self::Active => Self::PeerClosed,
+      _ => self,
+    }
+  }
+}
+
+/// Tracks whether the idle keep-alive timer has been armed with the driver.
+///
+/// The driver's `ArmTimer` replaces an existing deadline, so the protocol must
+/// remember whether it already asked for the timer; re-arming on every idle
+/// step would let slow partial requests extend their own timeout.
+#[derive(Debug, Default)]
+struct IdleTimer {
+  armed: bool,
+}
+
+impl IdleTimer {
+  fn is_armed(&self) -> bool {
+    self.armed
+  }
+
+  fn mark_armed(&mut self) {
+    self.armed = true;
+  }
+
+  fn clear(&mut self) {
+    self.armed = false;
+  }
+
+  fn disarm(&mut self) -> bool {
+    std::mem::replace(&mut self.armed, false)
+  }
+}
+
+/// The HTTP/1.1 stream protocol.
+pub struct HttpProtocol {
+  shared: Shared,
+  buf: BytesMut,
+  responses: ResponseQueue,
+  phase: Phase,
+  idle_timer: IdleTimer,
 }
 
 impl Default for HttpProtocol {
@@ -128,16 +285,11 @@ impl HttpProtocol {
   pub(crate) fn with_shared_config(config: Arc<Config>) -> Self {
     let work_dir = WorkDir::new(&config.work_dir);
     Self {
-      config,
-      work_dir,
+      shared: Shared { config, work_dir },
       buf: BytesMut::new(),
-      pending: VecDeque::new(),
-      next_id: 0,
-      in_flight: 0,
-      read_paused: false,
-      closing: false,
-      idle_armed: false,
-      read_closed: false,
+      responses: ResponseQueue::new(),
+      phase: Phase::Active,
+      idle_timer: IdleTimer::default(),
     }
   }
 
@@ -147,7 +299,7 @@ impl HttpProtocol {
       return Ok(None);
     }
 
-    let Some(head) = parse_head(&self.buf, &self.config)? else {
+    let Some(head) = parse_head(&self.buf, &self.shared.config)? else {
       return Ok(None);
     };
     let bytes = self.buf.split_to(head.total).freeze();
@@ -163,7 +315,7 @@ impl HttpProtocol {
 
   /// Queues an immediately available response.
   fn respond(&mut self, response: Payload) {
-    self.pending.push_back(ResponseSlot::Ready(PreparedBody::Bytes(response)));
+    self.responses.push_ready(PreparedBody::Bytes(response));
   }
 
   /// Queues an empty response with `status` and `context`.
@@ -176,13 +328,10 @@ impl HttpProtocol {
     &mut self, target: String, head_only: bool, context: ResponseContext,
     ctx: &mut Context<'_, HttpCommand>,
   ) {
-    let id = self.next_id;
-    self.next_id = self.next_id.wrapping_add(1);
-    self.in_flight += 1;
-    self.pending.push_back(ResponseSlot::Pending(id));
+    let id = self.responses.reserve();
 
-    let work_dir = self.work_dir.clone();
-    let config = Arc::clone(&self.config);
+    let work_dir = self.shared.work_dir.clone();
+    let config = Arc::clone(&self.shared.config);
     ctx.spawn_command(async move {
       let response =
         serve_file(&work_dir, &config.mime_types, &target, head_only, context)
@@ -197,7 +346,7 @@ impl HttpProtocol {
   ) {
     let context = connection_context(request);
     if !context.keep_alive {
-      self.closing = true;
+      self.phase = self.phase.begin_close();
     }
 
     match request.method() {
@@ -234,80 +383,20 @@ impl HttpProtocol {
     &mut self, ctx: &mut Context<'_, HttpCommand>, command: HttpCommand,
   ) {
     let HttpCommand::FileResponse { id, response } = command;
-    self.complete_file_response(id, response);
-    self.resume_read_if_needed(ctx);
+    self.responses.complete(id, response);
     self.process_buffer(ctx);
-  }
-
-  /// Fills the pending slot `id` with the completed `response`.
-  fn complete_file_response(&mut self, id: u64, response: PreparedBody) {
-    let slot = self.pending.iter_mut().find(
-      |slot| matches!(slot, ResponseSlot::Pending(waiting) if *waiting == id),
-    );
-    if let Some(slot) = slot {
-      *slot = ResponseSlot::Ready(response);
-      self.in_flight -= 1;
-    }
-  }
-
-  /// Resumes reading once the in-flight limit is no longer reached.
-  fn resume_read_if_needed(&mut self, ctx: &mut Context<'_, HttpCommand>) {
-    if self.read_paused && !self.closing && self.in_flight < MAX_IN_FLIGHT {
-      ctx.resume_read();
-      self.read_paused = false;
-    }
-  }
-
-  /// Writes as much pending response data as the current output budget allows.
-  fn drain_output(&mut self, ctx: &mut Context<'_, HttpCommand>) -> bool {
-    let mut wrote = false;
-
-    while let Some(ResponseSlot::Ready(body)) = self.pending.front_mut() {
-      match body {
-        PreparedBody::Bytes(payload) => {
-          if ctx.write_bytes(payload) == 0 {
-            break;
-          }
-
-          wrote = true;
-          if payload.is_empty() {
-            self.pending.pop_front();
-          }
-        },
-        PreparedBody::File { head, file } => {
-          if !head.is_empty() {
-            if ctx.write_bytes(head) == 0 {
-              break;
-            }
-
-            wrote = true;
-            if !head.is_empty() {
-              break;
-            }
-          }
-
-          let file = file.clone();
-          ctx.write_file(file);
-          wrote = true;
-          self.pending.pop_front();
-          break;
-        },
-      }
-    }
-
-    wrote
   }
 
   /// Parses every complete request currently buffered and queues responses.
   fn process_buffer(&mut self, ctx: &mut Context<'_, HttpCommand>) {
     self.parse_buffered_requests(ctx);
-    self.update_read_pause(ctx);
+    self.sync_read_pause(ctx);
     self.drain_and_flush(ctx);
   }
 
   /// Parses buffered requests until input is incomplete or the limit is hit.
   fn parse_buffered_requests(&mut self, ctx: &mut Context<'_, HttpCommand>) {
-    while !self.closing && self.in_flight < MAX_IN_FLIGHT {
+    while self.phase.can_parse() && self.responses.in_flight() < MAX_IN_FLIGHT {
       match self.parse_request() {
         Ok(Some(request)) => {
           self.cancel_idle_timer(ctx);
@@ -328,21 +417,26 @@ impl HttpProtocol {
   fn respond_error(&mut self, error: HttpError) {
     let response =
       Response::from(error.into_response(())).build_no_body_response();
-    self.closing = true;
+    self.phase = self.phase.begin_close();
     self.respond(Payload::from(response));
   }
 
-  /// Pauses reading while the in-flight response limit is reached.
-  fn update_read_pause(&mut self, ctx: &mut Context<'_, HttpCommand>) {
-    if !self.read_paused && self.in_flight >= MAX_IN_FLIGHT {
+  /// Declares the desired read-pause level to the driver.
+  ///
+  /// The desired level is derived from current protocol state on every call,
+  /// so the driver remains the only owner of the paused flag.
+  fn sync_read_pause(&self, ctx: &mut Context<'_, HttpCommand>) {
+    if self.phase.stops_reading() || self.responses.in_flight() >= MAX_IN_FLIGHT
+    {
       ctx.pause_read();
-      self.read_paused = true;
+    } else {
+      ctx.resume_read();
     }
   }
 
   /// Drains pending responses and flushes when the queue becomes empty.
   fn drain_and_flush(&mut self, ctx: &mut Context<'_, HttpCommand>) {
-    if self.drain_output(ctx) && self.pending.is_empty() {
+    if self.responses.drain(ctx) && self.responses.is_empty() {
       ctx.flush();
     }
     self.close_if_finished(ctx);
@@ -351,8 +445,9 @@ impl HttpProtocol {
   /// Requests a graceful close once every queued response has been drained,
   /// otherwise arms the idle keep-alive timer when the connection is idle.
   fn close_if_finished(&mut self, ctx: &mut Context<'_, HttpCommand>) {
-    if self.closing {
-      if self.pending.is_empty() {
+    if self.phase.closes_after_drain() {
+      if self.responses.is_empty() {
+        self.phase = Phase::Closed;
         ctx.close(CloseMode::Graceful);
       }
       return;
@@ -363,29 +458,26 @@ impl HttpProtocol {
 
   /// Cancels the idle keep-alive timer when it is armed.
   fn cancel_idle_timer(&mut self, ctx: &mut Context<'_, HttpCommand>) {
-    if self.idle_armed {
+    if self.idle_timer.disarm() {
       ctx.cancel_timer(consts::IDLE_CONNECTION_GUARD_ID.into());
-      self.idle_armed = false;
     }
   }
 
   /// Arms the idle keep-alive timer when the connection has no work left.
   fn arm_idle_timer_if_idle(&mut self, ctx: &mut Context<'_, HttpCommand>) {
-    if self.idle_armed
-      || self.closing
-      || self.read_closed
-      || !self.pending.is_empty()
-      || self.in_flight > 0
-      || self.config.keep_alive_timeout == 0
+    if !self.phase.can_arm_idle_timer()
+      || self.idle_timer.is_armed()
+      || !self.responses.is_empty()
+      || self.shared.config.keep_alive_timeout == 0
     {
       return;
     }
 
     ctx.arm_timer(
       consts::IDLE_CONNECTION_GUARD_ID.into(),
-      ctx.now() + Duration::from_millis(self.config.keep_alive_timeout),
+      ctx.now() + Duration::from_millis(self.shared.config.keep_alive_timeout),
     );
-    self.idle_armed = true;
+    self.idle_timer.mark_armed();
   }
 }
 
@@ -407,10 +499,10 @@ impl StreamProtocol for HttpProtocol {
       },
       Input::Timer(id) => {
         if id.0 == consts::IDLE_CONNECTION_GUARD_ID {
-          self.idle_armed = false;
-          if !self.closing && !self.read_closed && self.pending.is_empty() {
-            self.closing = true;
-            ctx.close(CloseMode::Graceful);
+          self.idle_timer.clear();
+          if self.phase == Phase::Active && self.responses.is_empty() {
+            self.phase = self.phase.begin_close();
+            self.close_if_finished(ctx);
           }
         }
         Ok(())
@@ -422,16 +514,16 @@ impl StreamProtocol for HttpProtocol {
       Input::Closed(CloseReason::LocalClose) => {
         // The driver is already closing; do not parse new requests or
         // request another close while it finishes.
-        self.read_closed = true;
-        self.idle_armed = false;
+        self.phase = Phase::Closed;
+        self.idle_timer.clear();
         Ok(())
       },
       Input::Closed(_) => {
         // Requests that were already buffered when the peer closed its write
         // side must still be answered. Only an incomplete trailing request
         // stays in the buffer.
-        self.read_closed = true;
-        self.idle_armed = false;
+        self.phase = self.phase.mark_peer_closed();
+        self.idle_timer.clear();
         self.process_buffer(ctx);
         Ok(())
       },
@@ -444,27 +536,23 @@ impl StreamProtocol for HttpProtocol {
   }
 
   fn poll(
-    &mut self, ctx: &mut Context<'_, Self::Command>, waker: &Waker,
-  ) -> Poll<Result<(), Self::Error>> {
-    let wrote = self.drain_output(ctx);
-    let Some(front) = self.pending.front() else {
+    &mut self, ctx: &mut Context<'_, Self::Command>, _waker: &Waker,
+  ) -> Result<Pace, Self::Error> {
+    let wrote = self.responses.drain(ctx);
+    let Some(front) = self.responses.front() else {
       if wrote {
         ctx.flush();
       }
       self.close_if_finished(ctx);
-      return Poll::Ready(Ok(()));
+      return Ok(Pace::Idle);
     };
 
     match front {
-      // Output was cut short by the budget. Wake the driver so it polls again
-      // and continues draining.
-      ResponseSlot::Ready(_) => {
-        waker.wake_by_ref();
-        Poll::Pending
-      },
+      // Output was cut short by the budget; the driver polls again promptly.
+      ResponseSlot::Ready(_) => Ok(Pace::Continue),
       // Waiting for a command. The command cell wakes the driver when the
       // response arrives, so spinning here would only waste CPU.
-      ResponseSlot::Pending(_) => Poll::Pending,
+      ResponseSlot::Pending(_) => Ok(Pace::Waiting),
     }
   }
 }
@@ -569,7 +657,6 @@ mod tests {
     future::poll_fn,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    task::Poll,
     time::Instant,
   };
 
@@ -648,7 +735,7 @@ mod tests {
 
     fn poll_parts(
       &mut self, budget: usize,
-    ) -> (Vec<OutputPart>, Poll<Result<(), HttpError>>) {
+    ) -> (Vec<OutputPart>, Result<Pace, HttpError>) {
       let mut output = Output::new(budget);
       let mut effects = Effects::new();
       let polled = {
@@ -714,7 +801,7 @@ mod tests {
 
   fn poll_once(
     proto: &mut HttpProtocol, budget: usize,
-  ) -> (Vec<u8>, Poll<Result<(), HttpError>>) {
+  ) -> (Vec<u8>, Result<Pace, HttpError>) {
     let commands = CommandCell::<HttpCommand>::new();
     let mut output = Output::new(budget);
     let mut effects = Effects::new();
@@ -750,6 +837,27 @@ mod tests {
     match command {
       HttpCommand::FileResponse { id, .. } => *id,
     }
+  }
+
+  #[test]
+  fn response_queue_tracks_in_flight_while_completing_out_of_order() {
+    let mut queue = ResponseQueue::new();
+    let first = queue.reserve();
+    let second = queue.reserve();
+    assert_eq!((first, second), (0, 1));
+    assert_eq!(queue.in_flight(), 2);
+
+    queue
+      .complete(second, PreparedBody::Bytes(Payload::from_static(b"second")));
+    assert_eq!(queue.in_flight(), 1);
+    assert!(matches!(queue.front(), Some(ResponseSlot::Pending(0))));
+
+    queue.complete(first, PreparedBody::Bytes(Payload::from_static(b"first")));
+    assert_eq!(queue.in_flight(), 0);
+    assert!(matches!(queue.front(), Some(ResponseSlot::Ready(_))));
+
+    queue.complete(99, PreparedBody::Bytes(Payload::from_static(b"stale")));
+    assert_eq!(queue.in_flight(), 0);
   }
 
   #[test]
@@ -811,9 +919,9 @@ mod tests {
       let (chunk, polled) = poll_once(&mut proto, 128);
       received.extend_from_slice(&chunk);
       match polled {
-        Poll::Pending => continue,
-        Poll::Ready(Ok(())) => break,
-        Poll::Ready(Err(error)) => panic!("poll failed: {error}"),
+        Ok(Pace::Continue | Pace::Waiting) => continue,
+        Ok(Pace::Idle) => break,
+        Err(error) => panic!("poll failed: {error}"),
       }
     }
 
@@ -1047,9 +1155,9 @@ mod tests {
       }
 
       match polled {
-        Poll::Pending => continue,
-        Poll::Ready(Ok(())) => break,
-        Poll::Ready(Err(error)) => panic!("poll failed: {error}"),
+        Ok(Pace::Continue | Pace::Waiting) => continue,
+        Ok(Pace::Idle) => break,
+        Err(error) => panic!("poll failed: {error}"),
       }
     }
 

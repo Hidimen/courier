@@ -15,7 +15,7 @@ use std::{
   net::{SocketAddr, TcpListener},
   path::PathBuf,
   sync::mpsc,
-  task::{Poll, Waker},
+  task::Waker,
   thread,
   time::{Duration, Instant},
 };
@@ -23,7 +23,7 @@ use std::{
 use depot::{Config, Depot, StreamProvider};
 use network::transport::tcp::TcpTransport;
 use protocol::{
-  Protocol,
+  Pace, Protocol,
   stream::{Context, Input, StreamProtocol, close::CloseMode},
 };
 use tokio::{
@@ -137,9 +137,9 @@ impl StreamProtocol for BenchStream {
 
   fn poll(
     &mut self, ctx: &mut Context<'_, Self::Command>, _: &Waker,
-  ) -> Poll<Result<(), Self::Error>> {
+  ) -> Result<Pace, Self::Error> {
     self.emit(ctx);
-    if self.remaining > 0 { Poll::Pending } else { Poll::Ready(Ok(())) }
+    if self.remaining > 0 { Ok(Pace::Continue) } else { Ok(Pace::Idle) }
   }
 }
 

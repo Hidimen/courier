@@ -1,7 +1,7 @@
-use std::task::{Poll, Waker};
+use std::task::Waker;
 
 use crate::{
-  Protocol,
+  Pace, Protocol,
   stream::{Context, Input},
 };
 
@@ -29,15 +29,25 @@ pub trait StreamProtocol: Protocol {
     input: Input<Self::Command>,
   ) -> Result<(), Self::Error>;
 
-  /// Polls the protocol's own work.
+  /// Polls the protocol's own work and returns its scheduling intent.
   ///
-  /// `Pending` means work is outstanding and `waker` has been registered;
-  /// `Ready` means the protocol has nothing left to do until it receives new
-  /// input. A protocol without its own event sources keeps the default.
+  /// A protocol without its own event sources keeps the default, which
+  /// returns [`Pace::Idle`].
+  ///
+  /// # Returns
+  ///
+  /// Returns [`Pace::Idle`] when polling should pause until new input
+  /// arrives, [`Pace::Waiting`] when an external wakeup source is
+  /// expected, or [`Pace::Continue`] when another poll should run soon.
+  ///
+  /// # Errors
+  ///
+  /// Returns `Self::Error` when an internal protocol operation fails, in which
+  /// case the driver stops driving the connection.
   fn poll(
     &mut self, ctx: &mut Context<'_, Self::Command>, waker: &Waker,
-  ) -> Poll<Result<(), Self::Error>> {
+  ) -> Result<Pace, Self::Error> {
     let _ = (ctx, waker);
-    Poll::Ready(Ok(()))
+    Ok(Pace::Idle)
   }
 }

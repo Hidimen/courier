@@ -20,7 +20,7 @@ use bytes::BytesMut;
 use logger::error;
 use network::transport::DatagramTransport;
 use protocol::{
-  CommandCell, Payload, Spawner, Task, TimerId,
+  CommandCell, Pace, Payload, Spawner, Task, TimerId,
   datagram::{
     Context, DatagramProtocol, Input, Output,
     close::{self, CloseMode},
@@ -124,10 +124,10 @@ enum Wake<C, E> {
   WriteFailed(io::Error),
   Timer(TimerId),
   Command(Option<C>),
-  /// The protocol is still working; any output it produced has been collected.
-  ProtocolPending,
+  /// The protocol asked to run again soon, or produced output while waiting.
+  ProtocolContinue,
   /// The protocol has no outstanding work until new input arrives.
-  ProtocolReady,
+  ProtocolIdle,
   ProtocolError(E),
   Shutdown,
 }
@@ -172,11 +172,10 @@ impl<P: DatagramProtocol> Proto<P> {
     self.state.step(&mut context, input)
   }
 
-  /// Polls the protocol's own work. `Pending` means a waker has been
-  /// registered, `Ready` means the protocol has nothing outstanding.
+  /// Polls the protocol's own work and returns its scheduling intent.
   fn poll(
     &mut self, commands: &CommandCell<P::Command>, waker: &Waker,
-  ) -> Poll<Result<(), P::Error>> {
+  ) -> Result<Pace, P::Error> {
     let mut context = Context::new(
       Instant::now(),
       self.peer,
@@ -219,7 +218,7 @@ struct DatagramDriver<P: DatagramProtocol, T: DatagramTransport> {
   closed_delivered: bool,
   /// The protocol reported having no outstanding work, so polling it again
   /// would only burn CPU until it receives new input.
-  protocol_ready: bool,
+  protocol_idle: bool,
   /// `Input::Opened` is delivered exactly once, before the first wait.
   opened: bool,
 }
@@ -244,7 +243,7 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
       write_blocked: false,
       transport_done: false,
       closed_delivered: false,
-      protocol_ready: false,
+      protocol_idle: false,
       opened: false,
     }
   }
@@ -290,9 +289,14 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
         self.mark_transport_done();
         self.feed(Input::Closed(close::CloseReason::TransportError))
       },
-      Wake::ProtocolPending => Flow::Continue,
-      Wake::ProtocolReady => {
-        self.protocol_ready = true;
+      Wake::ProtocolContinue => {
+        // Yield so a continuous stream of `Continue` cannot starve other
+        // tasks or ready I/O branches on this runtime worker.
+        tokio::task::yield_now().await;
+        Flow::Continue
+      },
+      Wake::ProtocolIdle => {
+        self.protocol_idle = true;
         Flow::Continue
       },
       Wake::ProtocolError(e) => {
@@ -372,13 +376,13 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
         write_blocked,
         transport_done,
         closed_delivered,
-        protocol_ready,
+        protocol_idle,
         ..
       } = self;
       let transport = &*transport;
 
       let can_read = !*input_paused && !*output_blocked && !*transport_done;
-      let can_poll = !*closed_delivered && !*protocol_ready && !*output_blocked;
+      let can_poll = !*closed_delivered && !*protocol_idle && !*output_blocked;
       let can_write = *write_blocked && !*transport_done;
       let can_command = commands.is_active();
 
@@ -425,16 +429,19 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
           let commands_activated =
             !was_active && commands.is_active();
           match poll {
-            Poll::Pending
+            Ok(Pace::Idle) => Poll::Ready(Wake::ProtocolIdle),
+            Ok(Pace::Continue) => {
+              Poll::Ready(Wake::ProtocolContinue)
+            },
+            Ok(Pace::Waiting)
               if produced > 0
                 || !proto.effects.is_empty()
                 || commands_activated =>
             {
-              Poll::Ready(Wake::ProtocolPending)
+              Poll::Ready(Wake::ProtocolContinue)
             },
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(())) => Poll::Ready(Wake::ProtocolReady),
-            Poll::Ready(Err(e)) => Poll::Ready(Wake::ProtocolError(e)),
+            Ok(Pace::Waiting) => Poll::Pending,
+            Err(e) => Poll::Ready(Wake::ProtocolError(e)),
           }
         }) => wake,
       };
@@ -505,7 +512,7 @@ impl<P: DatagramProtocol, T: DatagramTransport> DatagramDriver<P, T> {
   /// Steps the protocol and collects whatever it produced.
   fn feed(&mut self, input: Input<P::Command>) -> Flow {
     // Any new input may give the protocol work to do, so re-arm its branch.
-    self.protocol_ready = false;
+    self.protocol_idle = false;
 
     match self.proto.step(&self.commands, input) {
       Ok(()) => {
@@ -649,12 +656,13 @@ mod tests {
       Arc, Mutex,
       atomic::{AtomicUsize, Ordering},
     },
+    task::Waker,
     time::Duration,
   };
 
   use network::transport::{DatagramTransport, Transport};
   use protocol::{
-    Payload, Protocol, TimerId,
+    Pace, Payload, Protocol, TimerId,
     datagram::{
       Context as ProtoContext, DatagramProtocol, Input, close::CloseMode,
     },
@@ -1080,6 +1088,68 @@ mod tests {
       vec![b"partial".to_vec(), b"last".to_vec(), b"after".to_vec()]
     );
     assert!(!task.is_finished());
+
+    stop_driver(shutdown, task).await;
+  }
+
+  struct PaceProto {
+    remaining: usize,
+    polls: Arc<AtomicUsize>,
+  }
+
+  impl Protocol for PaceProto {
+    type Command = ();
+    type Error = io::Error;
+    const NAME: &'static str = "test:poll-progress";
+  }
+
+  impl DatagramProtocol for PaceProto {
+    fn step(
+      &mut self, ctx: &mut ProtoContext<'_, Self::Command>,
+      input: Input<Self::Command>,
+    ) -> Result<(), Self::Error> {
+      match input {
+        Input::Opened => self.remaining = 3,
+        Input::Message { peer: from, .. } => {
+          let _ = ctx.write_bytes(from, Payload::from_static(b"ack"));
+        },
+        _ => {},
+      }
+      Ok(())
+    }
+
+    fn poll(
+      &mut self, ctx: &mut ProtoContext<'_, Self::Command>, _waker: &Waker,
+    ) -> Result<Pace, Self::Error> {
+      self.polls.fetch_add(1, Ordering::SeqCst);
+      if self.remaining == 0 {
+        return Ok(Pace::Idle);
+      }
+
+      let _ = ctx.write_bytes(peer(), Payload::from_static(b"chunk"));
+      self.remaining -= 1;
+      Ok(Pace::Continue)
+    }
+  }
+
+  #[tokio::test]
+  async fn pace_continue_and_idle_control_polling() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let (transport, control) = fake_transport(true);
+    let (task, shutdown) =
+      spawn_driver(PaceProto { remaining: 0, polls: polls.clone() }, transport);
+
+    wait_until(|| {
+      control.sent().len() == 3 && polls.load(Ordering::SeqCst) >= 4
+    })
+    .await;
+    assert_eq!(polls.load(Ordering::SeqCst), 4);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(polls.load(Ordering::SeqCst), 4);
+
+    control.inject(b"ping");
+    wait_until(|| control.sent().len() == 4).await;
+    assert_eq!(control.sent()[3], b"ack");
 
     stop_driver(shutdown, task).await;
   }
